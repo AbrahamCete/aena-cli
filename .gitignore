@@ -1,0 +1,6 @@
+/aena
+/dist/
+*.exe
+*.out
+*.test
+coverage.txt
