@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/AbrahamCete/aena-cli/internal/aena"
 	"github.com/AbrahamCete/aena-cli/internal/cli"
+	"github.com/AbrahamCete/aena-cli/internal/mcp"
 )
 
 var version = ""
@@ -71,6 +73,9 @@ func main() {
 		Stdin:   os.Stdin,
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
+		RunMCP: func(ctx context.Context, c *aena.Client, in io.Reader, out io.Writer) error {
+			return mcp.ServeStdio(ctx, c, ver, in, out)
+		},
 	}
 	os.Exit(app.Run(ctx, os.Args[1:]))
 }
