@@ -210,4 +210,36 @@ func TestCLICommandsSanitizationAndValidation(t *testing.T) {
 			t.Fatalf("L2 decoded JSON message altered: err=%v msg=%q", err, env.Error.Message)
 		}
 	})
+
+	t.Run("empty [] board warning and conflicting duplicate status surface in human output", func(t *testing.T) {
+		code, out, errOut := runTestCLI(t, srv, "departures", "LPA", "--human")
+		if code != ExitOK || errOut != "" || !strings.Contains(out, "Warning:") || !strings.Contains(out, "empty departure list ([])") {
+			t.Fatalf("expected empty list warning in human output for LPA, code=%d err=%q out=%q", code, errOut, out)
+		}
+
+		conflictSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pagename") == "AENA_InfoAeropuertos" {
+				_, _ = w.Write([]byte(`[{"nombre":"Madrid-Barajas","iata":"MAD","oaci":"LEMD","ciudad":"Madrid","carto":"true"}]`))
+				return
+			}
+			if r.URL.Query().Get("flightType") == "S" {
+				_, _ = w.Write([]byte(`[
+					{"numVuelo":"700","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:00:00","iataOtro":"BCN","estado":"HOR","tipoVuelo":"S","terminal":"T4","puertaPrimera":"J50","compania":"IBE","iataCompania":"IB","nombreCompania":"Iberia"},
+					{"numVuelo":"700","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"CAN","tipoVuelo":"S","compania":"IBE","iataCompania":"IB","nombreCompania":"Iberia"}
+				]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		t.Cleanup(conflictSrv.Close)
+
+		code, out, errOut = runTestCLI(t, conflictSrv, "flight", "MAD", "IB700", "--type", "departures", "--human")
+		if code != ExitOK || errOut != "" || !strings.Contains(out, "cancelled") || !strings.Contains(out, "Alt Status: on_time (HOR)") {
+			t.Fatalf("expected cancelled + Alt Status in flight --human, code=%d err=%q out=%q", code, errOut, out)
+		}
+		code, out, errOut = runTestCLI(t, conflictSrv, "status", "MAD", "--human")
+		if code != ExitOK || errOut != "" || !strings.Contains(out, "cancelled: 1") || !strings.Contains(out, "status conflicts: 1") {
+			t.Fatalf("expected cancelled: 1 and status conflicts: 1 in status --human, code=%d err=%q out=%q", code, errOut, out)
+		}
+	})
 }

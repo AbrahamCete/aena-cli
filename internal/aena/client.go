@@ -142,6 +142,18 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if !isLoopbackHost(host) {
 		return "", &ValidationError{Message: "AENA_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
 	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	canonHost := strings.ToLower(host)
+	if ip := net.ParseIP(host); ip != nil {
+		canonHost = ip.String()
+	}
+	if port != "" {
+		u.Host = net.JoinHostPort(canonHost, port)
+	} else if strings.Contains(canonHost, ":") {
+		u.Host = "[" + canonHost + "]"
+	} else {
+		u.Host = canonHost
+	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
@@ -185,6 +197,9 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if u, err := url.Parse(c.baseURL); err == nil && isLoopbackHost(u.Hostname()) {
+			tr.Proxy = nil
+		}
 		// Do not clamp ResponseHeaderTimeout or Client.Timeout below a caller-raised ctx deadline (M6).
 		c.httpClient = &http.Client{
 			Transport:     tr,
@@ -306,25 +321,23 @@ func (c *Client) allAirports(ctx context.Context) ([]Airport, error) {
 	return out, nil
 }
 
-func (c *Client) needsFullSchedule(ap Airport, dateStr string, allDays bool) bool {
+func (c *Client) needsFullSchedule(loc *time.Location, dateStr string, allDays bool) bool {
 	if allDays {
 		return true
 	}
 	if dateStr == "" {
 		return false
 	}
-	loc := LocationForAirport(ap)
 	nowLocal := c.nowFunc().In(loc)
 	today := nowLocal.Format("2006-01-02")
 	tomorrow := nowLocal.AddDate(0, 0, 1).Format("2006-01-02")
 	return dateStr < today || dateStr > tomorrow
 }
 
-func (c *Client) isOutsideHorizon(ap Airport, dateStr string) bool {
+func (c *Client) isOutsideHorizon(loc *time.Location, dateStr string) bool {
 	if dateStr == "" {
 		return false
 	}
-	loc := LocationForAirport(ap)
 	nowLocal := c.nowFunc().In(loc)
 	today := nowLocal.Format("2006-01-02")
 	maxDate := nowLocal.AddDate(0, 0, horizonMaxDays).Format("2006-01-02")
@@ -375,11 +388,14 @@ func (c *Client) board(ctx context.Context, airportQuery, flightType string, opt
 		return nil, err
 	}
 
-	loc := LocationForAirport(ap)
+	loc, err := LocationForAirport(ap)
+	if err != nil {
+		return nil, err
+	}
 	nowLocal := c.nowFunc().In(loc)
 	today := nowLocal.Format("2006-01-02")
 
-	full := c.needsFullSchedule(ap, opts.Date, opts.AllDays)
+	full := c.needsFullSchedule(loc, opts.Date, opts.AllDays)
 	window := "2_days"
 	if full {
 		window = "full"
@@ -399,7 +415,7 @@ func (c *Client) board(ctx context.Context, airportQuery, flightType string, opt
 	}
 
 	// H1: Distinguish out-of-horizon empty dates from observed empty boards.
-	if total == 0 && opts.Date != "" && c.isOutsideHorizon(ap, opts.Date) {
+	if total == 0 && opts.Date != "" && c.isOutsideHorizon(loc, opts.Date) {
 		return nil, &NotFoundError{Message: fmt.Sprintf("date %s is outside AENA Infovuelos rolling horizon (roughly now-2h through +%d days) and returned no %ss for %s (%s)",
 			opts.Date, horizonMaxDays, direction, ap.Name, ap.IATA)}
 	}
@@ -438,10 +454,13 @@ func (c *Client) Flight(ctx context.Context, airportQuery, flightQuery string, o
 		return nil, err
 	}
 
-	loc := LocationForAirport(ap)
+	loc, err := LocationForAirport(ap)
+	if err != nil {
+		return nil, err
+	}
 	nowLocal := c.nowFunc().In(loc)
 
-	full := c.needsFullSchedule(ap, opts.Date, opts.AllDays)
+	full := c.needsFullSchedule(loc, opts.Date, opts.AllDays)
 	window := "2_days"
 	if full {
 		window = "full"
@@ -541,13 +560,16 @@ func (c *Client) AirportStatus(ctx context.Context, airportQuery, dateStr string
 		return nil, err
 	}
 
-	loc := LocationForAirport(ap)
+	loc, err := LocationForAirport(ap)
+	if err != nil {
+		return nil, err
+	}
 	nowLocal := c.nowFunc().In(loc)
 	targetDate := dateStr
 	if targetDate == "" {
 		targetDate = nowLocal.Format("2006-01-02")
 	}
-	full := c.needsFullSchedule(ap, targetDate, false)
+	full := c.needsFullSchedule(loc, targetDate, false)
 	window := "2_days"
 	if full {
 		window = "full"
@@ -580,7 +602,7 @@ func (c *Client) AirportStatus(ctx context.Context, airportQuery, dateStr string
 	total := depStats.Total + arrStats.Total
 
 	// H1: Reject dates outside AENA's rolling horizon that returned zero flights instead of reporting an empty daily total.
-	if total == 0 && c.isOutsideHorizon(ap, targetDate) {
+	if total == 0 && c.isOutsideHorizon(loc, targetDate) {
 		return nil, &NotFoundError{Message: fmt.Sprintf("date %s is outside AENA Infovuelos rolling horizon (roughly now-2h through +%d days) and returned no visible flights for %s (%s)",
 			targetDate, horizonMaxDays, ap.Name, ap.IATA)}
 	}

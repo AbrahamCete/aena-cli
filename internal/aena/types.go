@@ -2,6 +2,7 @@ package aena
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -31,6 +32,7 @@ var ValidNormalizedStatuses = []string{
 	"confirmed",
 	"unconfirmed",
 	"info_updated",
+	"unspecified",
 	"unknown",
 }
 
@@ -83,6 +85,8 @@ type Flight struct {
 	DuplicateRowsMerged    int      `json:"duplicate_rows_merged,omitempty"`
 	ConflictingEstimates   bool     `json:"conflicting_estimates,omitempty"`
 	AlternativeEstimatedAt []string `json:"alternative_estimated_at,omitempty"`
+	ConflictingStatuses    bool     `json:"conflicting_statuses,omitempty"`
+	AlternativeStatuses    []string `json:"alternative_statuses,omitempty"`
 	AmbiguousLocalTime     bool     `json:"ambiguous_local_time,omitempty"`
 	QualityNotes           []string `json:"quality_notes,omitempty"`
 
@@ -132,6 +136,7 @@ type DirectionStats struct {
 	ReportedDelayedStatusCount int            `json:"reported_delayed_status_count"`
 	CancelledCount             int            `json:"cancelled_count"`
 	DivertedCount              int            `json:"diverted_count"`
+	StatusConflictCount        int            `json:"status_conflict_count,omitempty"`
 	AvgDelayMinutes            *float64       `json:"avg_delay_minutes,omitempty"`
 	MaxDelayMinutes            *int           `json:"max_delay_minutes,omitempty"`
 	ByStatus                   map[string]int `json:"by_status"`
@@ -247,34 +252,50 @@ type rawAirport struct {
 	Carto  string `json:"carto"`
 }
 
+// rawFieldString tracks both the string value and whether the JSON key was present in the payload.
+type rawFieldString struct {
+	Value   string
+	Present bool
+}
+
+func (s *rawFieldString) UnmarshalJSON(b []byte) error {
+	s.Present = true
+	trimmed := bytes.TrimSpace(b)
+	if bytes.Equal(trimmed, []byte("null")) {
+		s.Value = ""
+		return nil
+	}
+	return json.Unmarshal(trimmed, &s.Value)
+}
+
 type rawFlight struct {
-	NumVuelo                 string `json:"numVuelo"`
-	IATAAena                 string `json:"iataAena"`
-	Fecha                    string `json:"fecha"`
-	HoraProgramada           string `json:"horaProgramada"`
-	FechaEstimada            string `json:"fechaEstimada"`
-	HoraEstimada             string `json:"horaEstimada"`
-	IATAOtro                 string `json:"iataOtro"`
-	Estado                   string `json:"estado"`
-	TipoVuelo                string `json:"tipoVuelo"`
-	CodigosCompania          string `json:"codigosCompania"`
-	Terminal                 string `json:"terminal"`
-	TipoAeronave             string `json:"tipoAeronave"`
-	PuertaPrimera            string `json:"puertaPrimera"`
-	PuertaSegunda            string `json:"puertaSegunda"`
-	MostradorDesde           string `json:"mostradorDesde"`
-	MostradorHasta           string `json:"mostradorHasta"`
-	CintaPrimera             string `json:"cintaPrimera"`
-	CintaSegunda             string `json:"cintaSegunda"`
-	SalaPrimera              string `json:"salaPrimera"`
-	SalaSegunda              string `json:"salaSegunda"`
-	CiudadIATAOtro           string `json:"ciudadIataOtro"`
-	Compania                 string `json:"compania"`
-	IATACompania             string `json:"iataCompania"`
-	OACICompania             string `json:"oaciCompania"`
-	NombreCompania           string `json:"nombreCompania"`
-	IATAsCompaniaSecundarios string `json:"iatasCompaniaSecundarios"`
-	OACIsCompaniaSecundarios string `json:"oacisCompaniaSecundarios"`
+	NumVuelo                 string         `json:"numVuelo"`
+	IATAAena                 string         `json:"iataAena"`
+	Fecha                    string         `json:"fecha"`
+	HoraProgramada           string         `json:"horaProgramada"`
+	FechaEstimada            string         `json:"fechaEstimada"`
+	HoraEstimada             string         `json:"horaEstimada"`
+	IATAOtro                 string         `json:"iataOtro"`
+	Estado                   rawFieldString `json:"estado"`
+	TipoVuelo                string         `json:"tipoVuelo"`
+	CodigosCompania          string         `json:"codigosCompania"`
+	Terminal                 string         `json:"terminal"`
+	TipoAeronave             string         `json:"tipoAeronave"`
+	PuertaPrimera            string         `json:"puertaPrimera"`
+	PuertaSegunda            string         `json:"puertaSegunda"`
+	MostradorDesde           string         `json:"mostradorDesde"`
+	MostradorHasta           string         `json:"mostradorHasta"`
+	CintaPrimera             string         `json:"cintaPrimera"`
+	CintaSegunda             string         `json:"cintaSegunda"`
+	SalaPrimera              string         `json:"salaPrimera"`
+	SalaSegunda              string         `json:"salaSegunda"`
+	CiudadIATAOtro           string         `json:"ciudadIataOtro"`
+	Compania                 string         `json:"compania"`
+	IATACompania             string         `json:"iataCompania"`
+	OACICompania             string         `json:"oaciCompania"`
+	NombreCompania           string         `json:"nombreCompania"`
+	IATAsCompaniaSecundarios string         `json:"iatasCompaniaSecundarios"`
+	OACIsCompaniaSecundarios string         `json:"oacisCompaniaSecundarios"`
 }
 
 // ParseExactJSONInt64 validates strict RFC 8259 JSON number grammar and parses an exact

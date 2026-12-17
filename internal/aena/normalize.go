@@ -57,30 +57,77 @@ func cleanAENAString(s string) string {
 	return t
 }
 
+// Explicit IATA timezone fallback tables used ONLY when AENA omits oaci on an airport entry.
+// Never silently guess Europe/Madrid for unknown airports or Canary Islands airports.
+var canaryIATASet = map[string]bool{
+	"ACE": true, // César Manrique-Lanzarote
+	"FUE": true, // Fuerteventura
+	"GMZ": true, // La Gomera
+	"LPA": true, // Gran Canaria
+	"SPC": true, // La Palma
+	"TFN": true, // Tenerife Norte-Ciudad de La Laguna
+	"TFS": true, // Tenerife Sur
+	"VDE": true, // El Hierro
+}
+
+var madridIATASet = map[string]bool{
+	"ABC": true, "AEI": true, "AGP": true, "ALC": true, "BCN": true, "BIO": true,
+	"BJZ": true, "EAS": true, "GRO": true, "GRX": true, "HSK": true, "IBZ": true,
+	"JCU": true, "LCG": true, "LEI": true, "LEN": true, "MAD": true, "MAH": true,
+	"MCV": true, "MJV": true, "MLN": true, "ODB": true, "OVD": true, "PMI": true,
+	"PNA": true, "QSA": true, "REU": true, "RGS": true, "RJ2": true, "RJL": true,
+	"RMU": true, "SBO": true, "SCQ": true, "SDR": true, "SLM": true, "SVQ": true,
+	"VGO": true, "VIT": true, "VLC": true, "VLL": true, "XRY": true, "ZAZ": true,
+}
+
 // AirportTimezone returns the authoritative IANA timezone for an AENA airport.
 // All 8 Canary Islands airports use ICAO prefix "GC" (Atlantic/Canary);
 // Peninsula, Balearics (LE*), Ceuta and Melilla (GE*) use Europe/Madrid.
-func AirportTimezone(icao string) (string, *time.Location) {
-	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(icao)), "GC") {
-		return tzCanary, locCanary
+// When ICAO is omitted, explicit IATA fallback tables are consulted; unknown airports
+// or unrecognized ICAO prefixes return an UpstreamError instead of guessing Europe/Madrid.
+func AirportTimezone(iata, icao string) (string, *time.Location, error) {
+	cICAO := strings.ToUpper(cleanAENAString(icao))
+	cIATA := strings.ToUpper(cleanAENAString(iata))
+	if cICAO != "" {
+		switch {
+		case strings.HasPrefix(cICAO, "GC"):
+			return tzCanary, locCanary, nil
+		case strings.HasPrefix(cICAO, "LE"), strings.HasPrefix(cICAO, "GE"):
+			return tzMadrid, locMadrid, nil
+		default:
+			return "", nil, &UpstreamError{Message: fmt.Sprintf("AENA airport %q has unrecognized ICAO code %q; cannot determine authoritative timezone", cIATA, cICAO)}
+		}
 	}
-	return tzMadrid, locMadrid
+	if canaryIATASet[cIATA] {
+		return tzCanary, locCanary, nil
+	}
+	if madridIATASet[cIATA] {
+		return tzMadrid, locMadrid, nil
+	}
+	return "", nil, &UpstreamError{Message: fmt.Sprintf("AENA airport %q is missing ICAO code and is not in the known timezone table; refusing to assume Europe/Madrid", cIATA)}
 }
 
 // LocationForAirport returns the loaded IANA *time.Location for an Airport.
-func LocationForAirport(ap Airport) *time.Location {
-	if ap.Timezone == tzCanary || strings.HasPrefix(strings.ToUpper(ap.ICAO), "GC") {
-		return locCanary
+func LocationForAirport(ap Airport) (*time.Location, error) {
+	switch ap.Timezone {
+	case tzCanary:
+		return locCanary, nil
+	case tzMadrid:
+		return locMadrid, nil
 	}
-	return locMadrid
+	_, loc, err := AirportTimezone(ap.IATA, ap.ICAO)
+	return loc, err
 }
 
 // NormalizeStatus maps an official AENA Infovuelos 3-letter status code to a stable
-// normalized status and human label. Unknown non-empty codes return known=false honestly.
+// normalized status and human label. Empty/absent codes return unspecified (known=false)
+// and unmapped non-empty codes return unknown (known=false) honestly.
 func NormalizeStatus(raw string) (status, label string, known bool) {
 	code := strings.ToUpper(cleanAENAString(raw))
 	switch code {
-	case "", "INI", "SCH":
+	case "":
+		return "unspecified", "Unspecified", false
+	case "INI", "SCH":
 		return "scheduled", "Scheduled", true
 	case "HOR":
 		return "on_time", "On time", true
@@ -252,7 +299,10 @@ func normalizeAirports(raw []rawAirport) ([]Airport, error) {
 		if iata == "" || name == "" {
 			return nil, &UpstreamError{Message: "AENA airport catalog contained an entry missing iata or nombre"}
 		}
-		tz, _ := AirportTimezone(icao)
+		tz, _, err := AirportTimezone(iata, icao)
+		if err != nil {
+			return nil, err
+		}
 		ap := Airport{
 			IATA:     iata,
 			ICAO:     icao,
@@ -587,7 +637,7 @@ func flightRichnessScore(f Flight) int {
 	if f.RawStatus != "" {
 		score += 40
 	}
-	if f.Status != "scheduled" && f.Status != "unknown" {
+	if f.Status != "scheduled" && f.Status != "unknown" && f.Status != "unspecified" {
 		score += 20
 	}
 	if f.EstimatedAt != "" {
@@ -613,7 +663,25 @@ func flightRichnessScore(f Flight) int {
 	return score
 }
 
-func mergeFlightRecord(primary, secondary Flight) (Flight, bool) {
+func formatStatusEntry(status, raw string) string {
+	if raw == "" {
+		return status
+	}
+	return fmt.Sprintf("%s (%s)", status, raw)
+}
+
+func statusConflictPrecedence(status string) int {
+	switch status {
+	case "cancelled":
+		return 3
+	case "diverted":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func mergeFlightRecord(primary, secondary Flight) Flight {
 	if primary.Terminal == "" {
 		primary.Terminal = secondary.Terminal
 	}
@@ -645,14 +713,45 @@ func mergeFlightRecord(primary, secondary Flight) (Flight, bool) {
 	if primary.AirlineName == "" {
 		primary.AirlineName = secondary.AirlineName
 	}
+
+	// Preserve any prior conflict metadata carried by secondary before merging current fields.
+	if secondary.ConflictingStatuses {
+		primary.ConflictingStatuses = true
+		for _, alt := range secondary.AlternativeStatuses {
+			primary.AlternativeStatuses = appendUniqueString(primary.AlternativeStatuses, alt)
+		}
+	}
+	if secondary.ConflictingEstimates {
+		primary.ConflictingEstimates = true
+		for _, alt := range secondary.AlternativeEstimatedAt {
+			primary.AlternativeEstimatedAt = appendUniqueString(primary.AlternativeEstimatedAt, alt)
+		}
+	}
+
+	// Reconcile status: empty fills from non-empty without conflict; distinct non-empty statuses
+	// always record a conflict, and cancelled/diverted are never buried beneath richer rows.
 	if primary.RawStatus == "" && secondary.RawStatus != "" {
 		primary.RawStatus = secondary.RawStatus
 		primary.Status = secondary.Status
 		primary.StatusLabel = secondary.StatusLabel
 		primary.KnownStatus = secondary.KnownStatus
+	} else if primary.RawStatus != "" && secondary.RawStatus != "" {
+		sameStatus := primary.Status == secondary.Status && (primary.Status != "unknown" || primary.RawStatus == secondary.RawStatus)
+		if !sameStatus {
+			primary.ConflictingStatuses = true
+			if statusConflictPrecedence(secondary.Status) > statusConflictPrecedence(primary.Status) {
+				primary.AlternativeStatuses = appendUniqueString(primary.AlternativeStatuses, formatStatusEntry(primary.Status, primary.RawStatus))
+				primary.RawStatus = secondary.RawStatus
+				primary.Status = secondary.Status
+				primary.StatusLabel = secondary.StatusLabel
+				primary.KnownStatus = secondary.KnownStatus
+			} else {
+				primary.AlternativeStatuses = appendUniqueString(primary.AlternativeStatuses, formatStatusEntry(secondary.Status, secondary.RawStatus))
+			}
+			primary.QualityNotes = appendUniqueString(primary.QualityNotes, "conflicting_duplicate_statuses")
+		}
 	}
 
-	conflict := false
 	if primary.EstimatedAt == "" && secondary.EstimatedAt != "" {
 		primary.EstimatedDate = secondary.EstimatedDate
 		primary.EstimatedTime = secondary.EstimatedTime
@@ -662,26 +761,16 @@ func mergeFlightRecord(primary, secondary Flight) (Flight, bool) {
 		primary.hasDelaySeconds = secondary.hasDelaySeconds
 		primary.AmbiguousLocalTime = primary.AmbiguousLocalTime || secondary.AmbiguousLocalTime
 	} else if primary.EstimatedAt != "" && secondary.EstimatedAt != "" && primary.EstimatedAt != secondary.EstimatedAt {
-		conflict = true
 		primary.ConflictingEstimates = true
-		already := false
-		for _, alt := range primary.AlternativeEstimatedAt {
-			if alt == secondary.EstimatedAt {
-				already = true
-				break
-			}
-		}
-		if !already {
-			primary.AlternativeEstimatedAt = append(primary.AlternativeEstimatedAt, secondary.EstimatedAt)
-		}
+		primary.AlternativeEstimatedAt = appendUniqueString(primary.AlternativeEstimatedAt, secondary.EstimatedAt)
 		primary.QualityNotes = appendUniqueString(primary.QualityNotes, "conflicting_duplicate_estimates")
 	}
 
 	for _, note := range secondary.QualityNotes {
 		primary.QualityNotes = appendUniqueString(primary.QualityNotes, note)
 	}
-	primary.DuplicateRowsMerged++
-	return primary, conflict
+	primary.DuplicateRowsMerged += secondary.DuplicateRowsMerged + 1
+	return primary
 }
 
 func appendUniqueString(slice []string, val string) []string {
@@ -695,10 +784,29 @@ func appendUniqueString(slice []string, val string) []string {
 
 // normalizeFlights validates, normalizes, and reconciles overlapping marketing keys for one airport and direction.
 func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([]Flight, int, []string, error) {
-	loc := LocationForAirport(ap)
+	loc, err := LocationForAirport(ap)
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	expectedDirection := "departure"
 	if expectedFlightType == "L" {
 		expectedDirection = "arrival"
+	}
+
+	if len(raw) == 0 {
+		return []Flight{}, 0, []string{
+			fmt.Sprintf("AENA returned an empty %s list ([]) for %s (%s); cannot distinguish an airport with no scheduled flights from an upstream anomaly", expectedDirection, ap.Name, ap.IATA),
+		}, nil
+	}
+
+	estadoPresentCount := 0
+	for _, r := range raw {
+		if r.Estado.Present {
+			estadoPresentCount++
+		}
+	}
+	if estadoPresentCount == 0 {
+		return nil, 0, nil, &UpstreamError{Message: fmt.Sprintf("AENA flights payload for %s (%s) omitted the expected 'estado' field in all %d row(s) (possible upstream schema drift)", ap.IATA, expectedDirection, len(raw))}
 	}
 
 	dedupIdx := make(map[marketingFlightKey]int, len(raw))
@@ -707,10 +815,8 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 	invalidEstCount := 0
 	ambiguousLocalCount := 0
 	extremeNegativeDelayCount := 0
-	unknownStatusCount := 0
 	mismatchedMeta := 0
 	duplicatesReconciled := 0
-	conflictingDupEstCount := 0
 
 	for _, r := range raw {
 		rowAirport := strings.ToUpper(cleanAENAString(r.IATAAena))
@@ -753,11 +859,8 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 			}
 		}
 
-		rawStatus := strings.ToUpper(cleanAENAString(r.Estado))
+		rawStatus := strings.ToUpper(cleanAENAString(r.Estado.Value))
 		status, statusLabel, known := NormalizeStatus(rawStatus)
-		if !known {
-			unknownStatusCount++
-		}
 
 		f := Flight{
 			FlightCode:        flightCode,
@@ -860,18 +963,12 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 		}
 		if idx, exists := dedupIdx[key]; exists {
 			existing := out[idx]
-			var merged Flight
-			var conflict bool
 			if flightRichnessScore(f) > flightRichnessScore(existing) {
-				merged, conflict = mergeFlightRecord(f, existing)
+				out[idx] = mergeFlightRecord(f, existing)
 			} else {
-				merged, conflict = mergeFlightRecord(existing, f)
+				out[idx] = mergeFlightRecord(existing, f)
 			}
-			out[idx] = merged
 			duplicatesReconciled++
-			if conflict {
-				conflictingDupEstCount++
-			}
 			continue
 		}
 		dedupIdx[key] = len(out)
@@ -889,12 +986,35 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 		return out[i].FlightCode < out[j].FlightCode
 	})
 
+	conflictingDupEstCount := 0
+	conflictingDupStatusCount := 0
+	unknownStatusCount := 0
+	unspecifiedStatusCount := 0
+	for _, f := range out {
+		if f.ConflictingEstimates {
+			conflictingDupEstCount++
+		}
+		if f.ConflictingStatuses {
+			conflictingDupStatusCount++
+		}
+		if !f.KnownStatus {
+			if f.Status == "unspecified" {
+				unspecifiedStatusCount++
+			} else {
+				unknownStatusCount++
+			}
+		}
+	}
+
 	var warnings []string
 	if duplicatesReconciled > 0 {
 		warnings = append(warnings, fmt.Sprintf("reconciled %d overlapping duplicate marketing-flight row(s) from AENA", duplicatesReconciled))
 	}
 	if conflictingDupEstCount > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d reconciled flight(s) had conflicting estimated times across duplicate AENA rows (alternative_estimated_at preserved)", conflictingDupEstCount))
+	}
+	if conflictingDupStatusCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d reconciled flight(s) had conflicting statuses across duplicate AENA rows (conflicting_statuses/alternative_statuses preserved; cancellation takes precedence)", conflictingDupStatusCount))
 	}
 	if mismatchedMeta > 0 {
 		warnings = append(warnings, fmt.Sprintf("ignored %d row(s) whose airport or direction contradicted query %s/%s", mismatchedMeta, ap.IATA, expectedFlightType))
@@ -910,6 +1030,9 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 	}
 	if extremeNegativeDelayCount > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d flight(s) have estimated time more than 12h before scheduled time on supplied date (possible midnight date mismatch)", extremeNegativeDelayCount))
+	}
+	if unspecifiedStatusCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d flight(s) had an empty AENA status (status=unspecified, known_status=false)", unspecifiedStatusCount))
 	}
 	if unknownStatusCount > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d flight(s) have unmapped AENA status codes (status=unknown, raw_status preserved)", unknownStatusCount))
@@ -1086,6 +1209,9 @@ func computeDirectionStats(flights []Flight, date string) DirectionStats {
 		}
 		stats.Total++
 		stats.ByStatus[f.Status]++
+		if f.ConflictingStatuses {
+			stats.StatusConflictCount++
+		}
 		if f.Terminal != "" {
 			stats.ByTerminal[f.Terminal]++
 		}

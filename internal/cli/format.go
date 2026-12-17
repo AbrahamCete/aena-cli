@@ -151,7 +151,7 @@ func renderBoardHuman(w io.Writer, b *aena.FlightBoard) error {
 		if !f.KnownStatus && f.RawStatus != "" {
 			statusTxt = fmt.Sprintf("unknown (%s)", sanitizeText(f.RawStatus))
 		}
-		if f.ConflictingEstimates || f.AmbiguousLocalTime {
+		if f.ConflictingEstimates || f.ConflictingStatuses || f.AmbiguousLocalTime {
 			statusTxt += " *"
 		}
 		fmt.Fprintf(&buf, "%-10s  %-5s  %-5s  %6s  %-8s  %-18s  %-18s  %-4s  %-6s  %s\n",
@@ -203,6 +203,9 @@ func renderFlightSearchHuman(w io.Writer, res *aena.FlightSearchResult) error {
 			statusLine = fmt.Sprintf("%s [%s]", statusLine, sanitizeText(f.RawStatus))
 		}
 		fmt.Fprintf(&buf, "Status:     %s (%s)\n", sanitizeText(f.Status), statusLine)
+		if len(f.AlternativeStatuses) > 0 {
+			fmt.Fprintf(&buf, "Alt Status: %s (conflicting duplicate AENA row)\n", sanitizeText(strings.Join(f.AlternativeStatuses, ", ")))
+		}
 		if f.Terminal != "" || f.Aircraft != "" {
 			fmt.Fprintf(&buf, "Terminal:   %s | Aircraft: %s\n", fallbackDash(f.Terminal), fallbackDash(f.Aircraft))
 		}
@@ -259,8 +262,12 @@ func writeDirStats(buf *bytes.Buffer, label string, s aena.DirectionStats) {
 	if s.MaxDelayMinutes != nil {
 		maxStr = fmt.Sprintf("%+dm", *s.MaxDelayMinutes)
 	}
-	fmt.Fprintf(buf, "\n%s: %d visible | delayed >=15m: %d | status delayed: %d | cancelled: %d | diverted: %d | avg delay: %s | max delay: %s (n=%d)\n",
-		label, s.Total, s.Delayed15MinCount, s.ReportedDelayedStatusCount, s.CancelledCount, s.DivertedCount, avgStr, maxStr, s.WithDelayData)
+	conflictStr := ""
+	if s.StatusConflictCount > 0 {
+		conflictStr = fmt.Sprintf(" | status conflicts: %d", s.StatusConflictCount)
+	}
+	fmt.Fprintf(buf, "\n%s: %d visible | delayed >=15m: %d | status delayed: %d | cancelled: %d | diverted: %d%s | avg delay: %s | max delay: %s (n=%d)\n",
+		label, s.Total, s.Delayed15MinCount, s.ReportedDelayedStatusCount, s.CancelledCount, s.DivertedCount, conflictStr, avgStr, maxStr, s.WithDelayData)
 	if len(s.ByTerminal) > 0 {
 		fmt.Fprintf(buf, "  Terminals: %s\n", formatCountMap(s.ByTerminal))
 	}

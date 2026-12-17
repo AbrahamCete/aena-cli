@@ -606,6 +606,335 @@ func TestClientAuditRegressions(t *testing.T) {
 	})
 }
 
+func TestMaintainerReviewRegressions(t *testing.T) {
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	}
+
+	t.Run("empty estado is unspecified with known_status false, not Scheduled", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			raw        string
+			wantStatus string
+			wantLabel  string
+			wantKnown  bool
+		}{
+			{name: "empty string", raw: "", wantStatus: "unspecified", wantLabel: "Unspecified", wantKnown: false},
+			{name: "whitespace only", raw: "   ", wantStatus: "unspecified", wantLabel: "Unspecified", wantKnown: false},
+			{name: "literal null", raw: "null", wantStatus: "unspecified", wantLabel: "Unspecified", wantKnown: false},
+			{name: "SCH stays scheduled known", raw: "SCH", wantStatus: "scheduled", wantLabel: "Scheduled", wantKnown: true},
+			{name: "INI stays scheduled known", raw: "INI", wantStatus: "scheduled", wantLabel: "Scheduled", wantKnown: true},
+			{name: "unmapped code stays unknown", raw: "ZZZ", wantStatus: "unknown", wantLabel: "ZZZ", wantKnown: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st, lbl, known := NormalizeStatus(tc.raw)
+				if st != tc.wantStatus || lbl != tc.wantLabel || known != tc.wantKnown {
+					t.Fatalf("NormalizeStatus(%q) = (%q, %q, %v), want (%q, %q, %v)",
+						tc.raw, st, lbl, known, tc.wantStatus, tc.wantLabel, tc.wantKnown)
+				}
+			})
+		}
+
+		// Filter validation accepts "unspecified".
+		if err := ValidateBoardOptions(BoardOptions{Status: "unspecified"}); err != nil {
+			t.Fatalf("expected status=unspecified to be valid, got %v", err)
+		}
+
+		// Batch with present empty estado succeeds with known_status=false and warning.
+		rawEmptyEstado := `[
+			{"numVuelo":"100","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"null","horaEstimada":"null","iataOtro":"BCN","estado":"","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+		]`
+		var parsed []rawFlight
+		if err := decodeRawFlightsForTest(t, rawEmptyEstado, &parsed); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		ap := Airport{IATA: "MAD", ICAO: "LEMD", Name: "Madrid-Barajas", Timezone: tzMadrid}
+		flights, _, warnings, err := normalizeFlights(ap, "S", parsed)
+		if err != nil {
+			t.Fatalf("normalizeFlights with empty estado failed: %v", err)
+		}
+		if len(flights) != 1 || flights[0].Status != "unspecified" || flights[0].StatusLabel != "Unspecified" || flights[0].KnownStatus {
+			t.Fatalf("expected unspecified/known=false for empty estado, got %+v", flights)
+		}
+		joinedWarn := strings.Join(warnings, " | ")
+		if !strings.Contains(joinedWarn, "unspecified") {
+			t.Fatalf("expected unspecified status warning, got %v", warnings)
+		}
+	})
+
+	t.Run("missing estado key across all rows returns UpstreamError (schema drift)", func(t *testing.T) {
+		rawRenamed := `[
+			{"numVuelo":"100","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","statusVuelo":"CAN","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+			{"numVuelo":"101","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"13:00:00","iataOtro":"BCN","statusVuelo":"HOR","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+		]`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pagename") == "AENA_InfoAeropuertos" {
+				_, _ = w.Write([]byte(sampleAirportsJSON))
+				return
+			}
+			_, _ = w.Write([]byte(rawRenamed))
+		}))
+		t.Cleanup(srv.Close)
+		client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0), WithNowFunc(fixedNow))
+
+		_, err := client.Departures(context.Background(), "MAD", BoardOptions{})
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) || !strings.Contains(err.Error(), "estado") {
+			t.Fatalf("expected UpstreamError mentioning estado on missing key, got %v", err)
+		}
+		_, err = client.AirportStatus(context.Background(), "MAD", "2026-12-17")
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected AirportStatus UpstreamError on missing estado key, got %v", err)
+		}
+	})
+
+	t.Run("conflicting duplicate statuses never bury CAN and surface conflicts", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			rawJSON         string
+			wantStatus      string
+			wantRawStatus   string
+			wantConflict    bool
+			wantAltContains string
+			wantCancelled   int
+			wantConflictCnt int
+		}{
+			{
+				name: "sparse CAN vs rich HOR (HOR first) preserves cancelled and records conflict",
+				rawJSON: `[
+					{"numVuelo":"500","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:05:00","iataOtro":"BCN","estado":"HOR","tipoVuelo":"S","terminal":"T4","tipoAeronave":"A320","puertaPrimera":"J50","mostradorDesde":"801","mostradorHasta":"810","compania":"IBE","iataCompania":"IB","nombreCompania":"Iberia"},
+					{"numVuelo":"500","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"null","horaEstimada":"null","iataOtro":"BCN","estado":"CAN","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+				]`,
+				wantStatus:      "cancelled",
+				wantRawStatus:   "CAN",
+				wantConflict:    true,
+				wantAltContains: "on_time (HOR)",
+				wantCancelled:   1,
+				wantConflictCnt: 1,
+			},
+			{
+				name: "sparse CAN vs rich HOR (CAN first) preserves cancelled and records conflict",
+				rawJSON: `[
+					{"numVuelo":"500","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"null","horaEstimada":"null","iataOtro":"BCN","estado":"CAN","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+					{"numVuelo":"500","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:05:00","iataOtro":"BCN","estado":"HOR","tipoVuelo":"S","terminal":"T4","tipoAeronave":"A320","puertaPrimera":"J50","mostradorDesde":"801","mostradorHasta":"810","compania":"IBE","iataCompania":"IB","nombreCompania":"Iberia"}
+				]`,
+				wantStatus:      "cancelled",
+				wantRawStatus:   "CAN",
+				wantConflict:    true,
+				wantAltContains: "on_time (HOR)",
+				wantCancelled:   1,
+				wantConflictCnt: 1,
+			},
+			{
+				name: "sparse DES vs rich HOR preserves diverted and records conflict",
+				rawJSON: `[
+					{"numVuelo":"501","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:05:00","iataOtro":"BCN","estado":"HOR","tipoVuelo":"S","terminal":"T4","tipoAeronave":"A320","puertaPrimera":"J50","compania":"IBE","iataCompania":"IB"},
+					{"numVuelo":"501","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"DES","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+				]`,
+				wantStatus:      "diverted",
+				wantRawStatus:   "DES",
+				wantConflict:    true,
+				wantAltContains: "on_time (HOR)",
+				wantCancelled:   0,
+				wantConflictCnt: 1,
+			},
+			{
+				name: "rich HOR vs sparse RET keeps HOR and records status conflict",
+				rawJSON: `[
+					{"numVuelo":"502","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:00:00","iataOtro":"BCN","estado":"HOR","tipoVuelo":"S","terminal":"T4","tipoAeronave":"A320","puertaPrimera":"J50","compania":"IBE","iataCompania":"IB"},
+					{"numVuelo":"502","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"RET","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+				]`,
+				wantStatus:      "on_time",
+				wantRawStatus:   "HOR",
+				wantConflict:    true,
+				wantAltContains: "delayed (RET)",
+				wantCancelled:   0,
+				wantConflictCnt: 1,
+			},
+			{
+				name: "empty estado vs SCH fills SCH without false-positive conflict",
+				rawJSON: `[
+					{"numVuelo":"503","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+					{"numVuelo":"503","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"SCH","tipoVuelo":"S","terminal":"T4","compania":"IBE","iataCompania":"IB"}
+				]`,
+				wantStatus:      "scheduled",
+				wantRawStatus:   "SCH",
+				wantConflict:    false,
+				wantCancelled:   0,
+				wantConflictCnt: 0,
+			},
+			{
+				name: "INI vs SCH normalize to same scheduled status without conflict",
+				rawJSON: `[
+					{"numVuelo":"504","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"INI","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+					{"numVuelo":"504","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"SCH","tipoVuelo":"S","terminal":"T4","compania":"IBE","iataCompania":"IB"}
+				]`,
+				wantStatus:      "scheduled",
+				wantRawStatus:   "SCH",
+				wantConflict:    false,
+				wantCancelled:   0,
+				wantConflictCnt: 0,
+			},
+			{
+				name: "CAN vs DES prioritizes cancelled and records diverted alternative",
+				rawJSON: `[
+					{"numVuelo":"505","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:10:00","iataOtro":"BCN","estado":"DES","tipoVuelo":"S","terminal":"T4","puertaPrimera":"J50","compania":"IBE","iataCompania":"IB"},
+					{"numVuelo":"505","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"CAN","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+				]`,
+				wantStatus:      "cancelled",
+				wantRawStatus:   "CAN",
+				wantConflict:    true,
+				wantAltContains: "diverted (DES)",
+				wantCancelled:   1,
+				wantConflictCnt: 1,
+			},
+			{
+				name: "two distinct unmapped raw statuses record conflict",
+				rawJSON: `[
+					{"numVuelo":"506","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"XXX","tipoVuelo":"S","terminal":"T4","compania":"IBE","iataCompania":"IB"},
+					{"numVuelo":"506","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","iataOtro":"BCN","estado":"ZZZ","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+				]`,
+				wantStatus:      "unknown",
+				wantRawStatus:   "XXX",
+				wantConflict:    true,
+				wantAltContains: "unknown (ZZZ)",
+				wantCancelled:   0,
+				wantConflictCnt: 1,
+			},
+		}
+
+		ap := Airport{IATA: "MAD", ICAO: "LEMD", Name: "Madrid-Barajas", Timezone: tzMadrid}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var parsed []rawFlight
+				if err := decodeRawFlightsForTest(t, tc.rawJSON, &parsed); err != nil {
+					t.Fatalf("decode failed: %v", err)
+				}
+				flights, dups, warnings, err := normalizeFlights(ap, "S", parsed)
+				if err != nil {
+					t.Fatalf("normalizeFlights failed: %v", err)
+				}
+				if len(flights) != 1 || dups != 1 {
+					t.Fatalf("expected 1 reconciled flight and dups=1, got len=%d dups=%d", len(flights), dups)
+				}
+				f := flights[0]
+				if f.Status != tc.wantStatus || f.RawStatus != tc.wantRawStatus {
+					t.Fatalf("got status=%q(%q), want %q(%q)", f.Status, f.RawStatus, tc.wantStatus, tc.wantRawStatus)
+				}
+				if f.ConflictingStatuses != tc.wantConflict {
+					t.Fatalf("got ConflictingStatuses=%v, want %v (flight=%+v)", f.ConflictingStatuses, tc.wantConflict, f)
+				}
+				if tc.wantConflict {
+					if !strings.Contains(strings.Join(f.AlternativeStatuses, ","), tc.wantAltContains) {
+						t.Fatalf("expected AlternativeStatuses to contain %q, got %v", tc.wantAltContains, f.AlternativeStatuses)
+					}
+					if !strings.Contains(strings.Join(f.QualityNotes, ","), "conflicting_duplicate_statuses") {
+						t.Fatalf("expected QualityNotes to contain conflicting_duplicate_statuses, got %v", f.QualityNotes)
+					}
+					if !strings.Contains(strings.Join(warnings, " | "), "conflicting statuses") {
+						t.Fatalf("expected board warning for conflicting statuses, got %v", warnings)
+					}
+				} else if len(f.AlternativeStatuses) != 0 {
+					t.Fatalf("expected no AlternativeStatuses, got %v", f.AlternativeStatuses)
+				}
+
+				st := computeDirectionStats(flights, "2026-12-17")
+				if st.CancelledCount != tc.wantCancelled || st.StatusConflictCount != tc.wantConflictCnt {
+					t.Fatalf("stats mismatch: got cancelled=%d conflicts=%d, want %d/%d",
+						st.CancelledCount, st.StatusConflictCount, tc.wantCancelled, tc.wantConflictCnt)
+				}
+			})
+		}
+	})
+
+	t.Run("empty [] upstream board emits explicit warning on departures, arrivals, and status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pagename") == "AENA_InfoAeropuertos" {
+				_, _ = w.Write([]byte(sampleAirportsJSON))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		t.Cleanup(srv.Close)
+		client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0), WithNowFunc(fixedNow))
+
+		board, err := client.Departures(context.Background(), "RJ2", BoardOptions{})
+		if err != nil {
+			t.Fatalf("Departures failed: %v", err)
+		}
+		if board.Count != 0 || !strings.Contains(strings.Join(board.Warnings, " | "), "empty departure list ([])") {
+			t.Fatalf("expected empty list warning on board, got count=%d warnings=%v", board.Count, board.Warnings)
+		}
+
+		st, err := client.AirportStatus(context.Background(), "RJ2", "2026-12-17")
+		if err != nil {
+			t.Fatalf("AirportStatus failed: %v", err)
+		}
+		joined := strings.Join(st.Warnings, " | ")
+		if !strings.Contains(joined, "empty departure list ([])") || !strings.Contains(joined, "empty arrival list ([])") {
+			t.Fatalf("expected empty list warnings on status, got %v", st.Warnings)
+		}
+	})
+
+	t.Run("missing oaci uses Canary IATA fallback and refuses to guess unknown airports", func(t *testing.T) {
+		for _, canaryIATA := range []string{"LPA", "TFS", "TFN", "ACE", "FUE", "SPC", "GMZ", "VDE"} {
+			tz, loc, err := AirportTimezone(canaryIATA, "")
+			if err != nil || tz != tzCanary || loc == nil {
+				t.Fatalf("Canary airport %s without oaci must resolve to Atlantic/Canary, got tz=%q loc=%v err=%v", canaryIATA, tz, loc, err)
+			}
+		}
+		if tz, _, err := AirportTimezone("MAD", ""); err != nil || tz != tzMadrid {
+			t.Fatalf("MAD without oaci should resolve to Europe/Madrid, got tz=%q err=%v", tz, err)
+		}
+		if _, _, err := AirportTimezone("XYZ", ""); err == nil {
+			t.Fatal("unknown airport XYZ without oaci must return error instead of silently assuming Europe/Madrid")
+		}
+		if _, _, err := AirportTimezone("MAD", "XXYY"); err == nil {
+			t.Fatal("unrecognized ICAO prefix XXYY must return error")
+		}
+
+		// Catalog with Canary airport missing oaci resolves Atlantic/Canary end-to-end.
+		aps, err := normalizeAirports([]rawAirport{
+			{IATA: "LPA", OACI: "", Nombre: "Gran Canaria", Ciudad: "Gran Canaria", Carto: "true"},
+		})
+		if err != nil || len(aps) != 1 || aps[0].Timezone != tzCanary {
+			t.Fatalf("expected LPA without oaci to get Atlantic/Canary, got err=%v aps=%+v", err, aps)
+		}
+		// Catalog with unknown airport missing oaci returns UpstreamError.
+		_, err = normalizeAirports([]rawAirport{
+			{IATA: "XYZ", OACI: "", Nombre: "Mystery Field", Ciudad: "Nowhere", Carto: "false"},
+		})
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected UpstreamError for unknown airport missing oaci, got %v", err)
+		}
+	})
+
+	t.Run("loopback transport disables environment proxy and canonicalizes host casing", func(t *testing.T) {
+		got, err := ValidateLoopbackBaseURL("HTTP://LOCALHOST:8787/")
+		if err != nil || got != "http://localhost:8787" {
+			t.Fatalf("expected canonical http://localhost:8787, got %q err=%v", got, err)
+		}
+		got6, err := ValidateLoopbackBaseURL("http://[0:0:0:0:0:0:0:1]:8787/")
+		if err != nil || got6 != "http://[::1]:8787" {
+			t.Fatalf("expected canonical http://[::1]:8787, got %q err=%v", got6, err)
+		}
+
+		loopClient := NewClient(WithBaseURL("http://127.0.0.1:8787"))
+		tr, ok := loopClient.httpClient.Transport.(*http.Transport)
+		if !ok || tr.Proxy != nil {
+			t.Fatalf("expected loopback client transport Proxy == nil, got %T (proxyNil=%v)", loopClient.httpClient.Transport, ok && tr.Proxy == nil)
+		}
+
+		pubClient := NewClient()
+		pubTr, ok := pubClient.httpClient.Transport.(*http.Transport)
+		if !ok || pubTr.Proxy == nil {
+			t.Fatalf("expected public default client transport to preserve ProxyFromEnvironment")
+		}
+	})
+}
+
 func decodeRawFlightsForTest(t *testing.T, raw string, dst *[]rawFlight) error {
 	t.Helper()
 	return json.Unmarshal([]byte(raw), dst)
