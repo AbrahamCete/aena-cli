@@ -15,7 +15,12 @@ const (
 	tzMadrid = "Europe/Madrid"
 	tzCanary = "Atlantic/Canary"
 
-	delayedThresholdMinutes = 15
+	delayedThresholdSeconds = 900 // exact 15 minutes (M5)
+
+	coverageRollingSnapshot = "rolling_window_snapshot"
+	countingUnitMarketing   = "marketing_flight_codes"
+
+	rollingWindowWarning = "AENA Infovuelos is a rolling window (roughly 2 hours prior to query through up to 14 days ahead); counts reflect visible marketing flight codes at retrieval time, not complete daily physical aircraft movements"
 )
 
 var (
@@ -103,10 +108,14 @@ func NormalizeStatus(raw string) (status, label string, known bool) {
 		return "cancelled", "Cancelled", true
 	case "DES":
 		return "diverted", "Diverted", true
-	case "NPT", "NPR":
+	case "NPT":
 		return "gate_changed", "New gate", true
-	case "NSH", "NSR":
+	case "NPR":
+		return "gate_changed", "New gate/route", true
+	case "NSH":
 		return "lounge_changed", "New lounge", true
+	case "NSR":
+		return "lounge_changed", "New lounge/route", true
 	case "CON":
 		return "confirmed", "Confirmed", true
 	case "SCO":
@@ -123,6 +132,11 @@ func ValidateDate(s string) (time.Time, error) {
 	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
 		return time.Time{}, &ValidationError{Message: fmt.Sprintf("invalid date %q: expected YYYY-MM-DD", s)}
 	}
+	for _, idx := range []int{0, 1, 2, 3, 5, 6, 8, 9} {
+		if s[idx] < '0' || s[idx] > '9' {
+			return time.Time{}, &ValidationError{Message: fmt.Sprintf("invalid date %q: expected YYYY-MM-DD", s)}
+		}
+	}
 	t, err := time.Parse("2006-01-02", s)
 	if err != nil || t.Format("2006-01-02") != s {
 		return time.Time{}, &ValidationError{Message: fmt.Sprintf("invalid calendar date %q: expected YYYY-MM-DD", s)}
@@ -130,23 +144,45 @@ func ValidateDate(s string) (time.Time, error) {
 	return t, nil
 }
 
-// ValidateClockTime validates an exact HH:MM 24-hour clock time and returns minutes since midnight.
+// ValidateClockTime strictly validates four ASCII digits and a colon (HH:MM, 00:00-23:59) (M3).
 func ValidateClockTime(s string) (int, error) {
 	if len(s) != 5 || s[2] != ':' {
 		return 0, &ValidationError{Message: fmt.Sprintf("invalid time %q: expected HH:MM (00:00-23:59)", s)}
 	}
-	hh, errH := strconv.Atoi(s[:2])
-	mm, errM := strconv.Atoi(s[3:])
-	if errH != nil || errM != nil || hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+	for _, idx := range []int{0, 1, 3, 4} {
+		if s[idx] < '0' || s[idx] > '9' {
+			return 0, &ValidationError{Message: fmt.Sprintf("invalid time %q: expected HH:MM (00:00-23:59)", s)}
+		}
+	}
+	hh := int(s[0]-'0')*10 + int(s[1]-'0')
+	mm := int(s[3]-'0')*10 + int(s[4]-'0')
+	if hh > 23 || mm > 59 {
 		return 0, &ValidationError{Message: fmt.Sprintf("invalid time %q: expected HH:MM (00:00-23:59)", s)}
 	}
 	return hh*60 + mm, nil
 }
 
-// ValidateBoardOptions validates all board query filters before any network I/O.
+// ValidateAirportQuery ensures an airport query has searchable alphanumeric content before I/O (M3).
+func ValidateAirportQuery(q string) error {
+	if strings.TrimSpace(q) == "" || foldText(q) == "" {
+		return &ValidationError{Message: fmt.Sprintf("invalid airport query %q: must contain letters or digits", q)}
+	}
+	return nil
+}
+
+// ValidateBoardOptions validates all board query filters before any network I/O (M3).
 func ValidateBoardOptions(opts BoardOptions) error {
 	if opts.Limit < 0 || opts.Limit > 5000 {
 		return &ValidationError{Message: fmt.Sprintf("invalid limit %d: must be between 0 and 5000", opts.Limit)}
+	}
+	if opts.OtherAirport != "" && foldText(opts.OtherAirport) == "" {
+		return &ValidationError{Message: fmt.Sprintf("invalid airport/city filter %q: must contain letters or digits", opts.OtherAirport)}
+	}
+	if opts.Airline != "" && foldText(opts.Airline) == "" {
+		return &ValidationError{Message: fmt.Sprintf("invalid airline filter %q: must contain letters or digits", opts.Airline)}
+	}
+	if opts.Terminal != "" && foldText(opts.Terminal) == "" {
+		return &ValidationError{Message: fmt.Sprintf("invalid terminal filter %q: must contain letters or digits", opts.Terminal)}
 	}
 	if opts.Date != "" {
 		if _, err := ValidateDate(opts.Date); err != nil {
@@ -183,10 +219,11 @@ func ValidateBoardOptions(opts BoardOptions) error {
 	return nil
 }
 
-// ValidateFlightQueryOptions validates flight lookup options before any network I/O.
+// ValidateFlightQueryOptions validates flight lookup options before any network I/O (M3).
 func ValidateFlightQueryOptions(flightQuery string, opts FlightQueryOptions) error {
-	if strings.TrimSpace(flightQuery) == "" {
-		return &ValidationError{Message: "flight number must not be blank"}
+	prefix, digits, suffix, rawClean := splitFlightQuery(flightQuery)
+	if rawClean == "" || (prefix == "" && digits == "" && suffix == "") {
+		return &ValidationError{Message: fmt.Sprintf("invalid flight query %q: must contain letters or digits", flightQuery)}
 	}
 	t := strings.ToLower(strings.TrimSpace(opts.Type))
 	if t != "" && t != "all" && t != "departures" && t != "arrivals" {
@@ -295,10 +332,10 @@ func FilterAirports(airports []Airport, query string) []Airport {
 
 // ResolveAirport resolves an airport by exact IATA, exact ICAO, exact folded name/city, or unique substring.
 func ResolveAirport(airports []Airport, query string) (Airport, error) {
-	trimmed := strings.TrimSpace(query)
-	if trimmed == "" {
-		return Airport{}, &ValidationError{Message: "airport query must not be blank"}
+	if err := ValidateAirportQuery(query); err != nil {
+		return Airport{}, err
 	}
+	trimmed := strings.TrimSpace(query)
 	upper := strings.ToUpper(trimmed)
 	for _, ap := range airports {
 		if ap.IATA == upper {
@@ -311,9 +348,6 @@ func ResolveAirport(airports []Airport, query string) (Airport, error) {
 		}
 	}
 	folded := foldText(trimmed)
-	if folded == "" {
-		return Airport{}, &ValidationError{Message: "airport query must not be blank"}
-	}
 
 	var exactName []Airport
 	for _, ap := range airports {
@@ -372,22 +406,123 @@ func buildAmbiguousError(query string, matches []Airport) *AmbiguousMatchError {
 	}
 }
 
-func parseAENADateTime(dateStr, timeStr string, loc *time.Location) (time.Time, bool) {
+// parseAENADateTime parses DD/MM/YYYY + HH:MM[:SS] strictly in loc, rejecting nonexistent
+// DST spring-forward wall times and flagging ambiguous autumn-fallback folds (M4).
+func parseAENADateTime(dateStr, timeStr string, loc *time.Location) (t time.Time, ok bool, ambiguous bool) {
 	d := cleanAENAString(dateStr)
 	tm := cleanAENAString(timeStr)
-	if d == "" || tm == "" {
-		return time.Time{}, false
+	if len(d) != 10 || d[2] != '/' || d[5] != '/' {
+		return time.Time{}, false, false
 	}
-	// AENA emits DD/MM/YYYY and HH:MM:SS (or occasionally HH:MM).
-	layout := "02/01/2006 15:04:05"
-	if len(tm) == 5 {
-		layout = "02/01/2006 15:04"
+	day, errD := parseTwoDigits(d[0], d[1])
+	mon, errM := parseTwoDigits(d[3], d[4])
+	yr, errY := strconv.Atoi(d[6:10])
+	if !errD || !errM || errY != nil || yr < 1970 || yr > 2100 || mon < 1 || mon > 12 || day < 1 || day > 31 {
+		return time.Time{}, false, false
 	}
-	parsed, err := time.ParseInLocation(layout, d+" "+tm, loc)
-	if err != nil {
-		return time.Time{}, false
+	for _, c := range d[6:10] {
+		if c < '0' || c > '9' {
+			return time.Time{}, false, false
+		}
 	}
-	return parsed, true
+
+	var hh, mm, ss int
+	switch len(tm) {
+	case 8:
+		if tm[2] != ':' || tm[5] != ':' {
+			return time.Time{}, false, false
+		}
+		var ok1, ok2, ok3 bool
+		hh, ok1 = parseTwoDigits(tm[0], tm[1])
+		mm, ok2 = parseTwoDigits(tm[3], tm[4])
+		ss, ok3 = parseTwoDigits(tm[6], tm[7])
+		if !ok1 || !ok2 || !ok3 {
+			return time.Time{}, false, false
+		}
+	case 5:
+		if tm[2] != ':' {
+			return time.Time{}, false, false
+		}
+		var ok1, ok2 bool
+		hh, ok1 = parseTwoDigits(tm[0], tm[1])
+		mm, ok2 = parseTwoDigits(tm[3], tm[4])
+		if !ok1 || !ok2 {
+			return time.Time{}, false, false
+		}
+	default:
+		return time.Time{}, false, false
+	}
+	if hh > 23 || mm > 59 || ss > 59 {
+		return time.Time{}, false, false
+	}
+
+	parsed := time.Date(yr, time.Month(mon), day, hh, mm, ss, 0, loc)
+	// Reject nonexistent calendar dates (e.g. 31/02) and nonexistent DST spring-forward times (e.g. 29/03 02:30).
+	if parsed.Year() != yr || int(parsed.Month()) != mon || parsed.Day() != day ||
+		parsed.Hour() != hh || parsed.Minute() != mm || parsed.Second() != ss {
+		return time.Time{}, false, false
+	}
+	return parsed, true, isAmbiguousLocalTime(parsed)
+}
+
+func parseTwoDigits(a, b byte) (int, bool) {
+	if a < '0' || a > '9' || b < '0' || b > '9' {
+		return 0, false
+	}
+	return int(a-'0')*10 + int(b-'0'), true
+}
+
+func isAmbiguousLocalTime(t time.Time) bool {
+	y, m, d := t.Date()
+	hh, mm, ss := t.Clock()
+	for _, delta := range []time.Duration{-time.Hour, time.Hour} {
+		other := t.Add(delta)
+		oy, om, od := other.Date()
+		oh, omm, os := other.Clock()
+		if oy == y && om == m && od == d && oh == hh && omm == mm && os == ss {
+			return true
+		}
+	}
+	return false
+}
+
+func isTwoCharIATA(s string) bool {
+	if len(s) != 2 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < 2; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			hasLetter = true
+		} else if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return hasLetter
+}
+
+// recoverIATAFromCodigosCompania conservatively extracts a 2-char IATA designator from
+// AENA's codigosCompania ("<IATA>,<ICAO>,...") ONLY when primary iataCompania is empty
+// and position 2 matches the row's ICAO compania (H3).
+func recoverIATAFromCodigosCompania(codigos, rowICAO string) string {
+	if rowICAO == "" {
+		return ""
+	}
+	c := cleanAENAString(codigos)
+	if c == "" {
+		return ""
+	}
+	parts := strings.Split(c, ",")
+	if len(parts) < 2 {
+		return ""
+	}
+	candIATA := strings.ToUpper(cleanAENAString(parts[0]))
+	pairICAO := strings.ToUpper(cleanAENAString(parts[1]))
+	if isTwoCharIATA(candIATA) && pairICAO == rowICAO {
+		return candIATA
+	}
+	return ""
 }
 
 func uniqueCleanValues(vals ...string) []string {
@@ -438,21 +573,146 @@ func formatCheckinCounters(from, to string) string {
 	return t
 }
 
-// normalizeFlights validates and normalizes raw AENA flight rows for one airport and direction.
-func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([]Flight, []string, error) {
+type marketingFlightKey struct {
+	airport   string
+	direction string
+	date      string
+	schedTime string
+	otherIATA string
+	code      string
+}
+
+func flightRichnessScore(f Flight) int {
+	score := 0
+	if f.RawStatus != "" {
+		score += 40
+	}
+	if f.Status != "scheduled" && f.Status != "unknown" {
+		score += 20
+	}
+	if f.EstimatedAt != "" {
+		score += 15
+	}
+	if f.Terminal != "" {
+		score += 10
+	}
+	if f.Gate != "" || f.BaggageBelt != "" {
+		score += 10
+	}
+	if f.CheckinCounters != "" || f.Hall != "" {
+		score += 8
+	}
+	if len(f.Aircraft) == 4 {
+		score += 6 // Prefer 4-char ICAO aircraft code (e.g. B788) over 3-char IATA placeholder (788).
+	} else if f.Aircraft != "" {
+		score += 3
+	}
+	if f.AirlineName != "" {
+		score += 4
+	}
+	return score
+}
+
+func mergeFlightRecord(primary, secondary Flight) (Flight, bool) {
+	if primary.Terminal == "" {
+		primary.Terminal = secondary.Terminal
+	}
+	if primary.Aircraft == "" || (len(primary.Aircraft) < 4 && len(secondary.Aircraft) == 4) {
+		primary.Aircraft = secondary.Aircraft
+	}
+	if primary.Gate == "" {
+		primary.Gate = secondary.Gate
+		primary.Gates = secondary.Gates
+	}
+	if primary.CheckinCounters == "" {
+		primary.CheckinCounters = secondary.CheckinCounters
+	}
+	if primary.BaggageBelt == "" {
+		primary.BaggageBelt = secondary.BaggageBelt
+		primary.BaggageBelts = secondary.BaggageBelts
+	}
+	if primary.Hall == "" {
+		primary.Hall = secondary.Hall
+		primary.Halls = secondary.Halls
+	}
+	if primary.AirlineIATA == "" && secondary.AirlineIATA != "" {
+		primary.AirlineIATA = secondary.AirlineIATA
+		primary.AirlineIATASource = secondary.AirlineIATASource
+	}
+	if primary.AirlineICAO == "" {
+		primary.AirlineICAO = secondary.AirlineICAO
+	}
+	if primary.AirlineName == "" {
+		primary.AirlineName = secondary.AirlineName
+	}
+	if primary.RawStatus == "" && secondary.RawStatus != "" {
+		primary.RawStatus = secondary.RawStatus
+		primary.Status = secondary.Status
+		primary.StatusLabel = secondary.StatusLabel
+		primary.KnownStatus = secondary.KnownStatus
+	}
+
+	conflict := false
+	if primary.EstimatedAt == "" && secondary.EstimatedAt != "" {
+		primary.EstimatedDate = secondary.EstimatedDate
+		primary.EstimatedTime = secondary.EstimatedTime
+		primary.EstimatedAt = secondary.EstimatedAt
+		primary.DelayMinutes = secondary.DelayMinutes
+		primary.delaySeconds = secondary.delaySeconds
+		primary.hasDelaySeconds = secondary.hasDelaySeconds
+		primary.AmbiguousLocalTime = primary.AmbiguousLocalTime || secondary.AmbiguousLocalTime
+	} else if primary.EstimatedAt != "" && secondary.EstimatedAt != "" && primary.EstimatedAt != secondary.EstimatedAt {
+		conflict = true
+		primary.ConflictingEstimates = true
+		already := false
+		for _, alt := range primary.AlternativeEstimatedAt {
+			if alt == secondary.EstimatedAt {
+				already = true
+				break
+			}
+		}
+		if !already {
+			primary.AlternativeEstimatedAt = append(primary.AlternativeEstimatedAt, secondary.EstimatedAt)
+		}
+		primary.QualityNotes = appendUniqueString(primary.QualityNotes, "conflicting_duplicate_estimates")
+	}
+
+	for _, note := range secondary.QualityNotes {
+		primary.QualityNotes = appendUniqueString(primary.QualityNotes, note)
+	}
+	primary.DuplicateRowsMerged++
+	return primary, conflict
+}
+
+func appendUniqueString(slice []string, val string) []string {
+	for _, s := range slice {
+		if s == val {
+			return slice
+		}
+	}
+	return append(slice, val)
+}
+
+// normalizeFlights validates, normalizes, and reconciles overlapping marketing keys for one airport and direction.
+func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([]Flight, int, []string, error) {
 	loc := LocationForAirport(ap)
 	expectedDirection := "departure"
 	if expectedFlightType == "L" {
 		expectedDirection = "arrival"
 	}
 
+	dedupIdx := make(map[marketingFlightKey]int, len(raw))
 	out := make([]Flight, 0, len(raw))
 	skippedInvalidTS := 0
+	invalidEstCount := 0
+	ambiguousLocalCount := 0
+	extremeNegativeDelayCount := 0
 	unknownStatusCount := 0
 	mismatchedMeta := 0
+	duplicatesReconciled := 0
+	conflictingDupEstCount := 0
 
 	for _, r := range raw {
-		// Verify returned row matches the requested airport and flight direction when populated.
 		rowAirport := strings.ToUpper(cleanAENAString(r.IATAAena))
 		if rowAirport != "" && rowAirport != ap.IATA {
 			mismatchedMeta++
@@ -464,7 +724,7 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 			continue
 		}
 
-		schedTime, okSched := parseAENADateTime(r.Fecha, r.HoraProgramada, loc)
+		schedTime, okSched, schedAmb := parseAENADateTime(r.Fecha, r.HoraProgramada, loc)
 		if !okSched {
 			skippedInvalidTS++
 			continue
@@ -472,17 +732,25 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 
 		flightNum := cleanAENAString(r.NumVuelo)
 		airlineIATA := strings.ToUpper(cleanAENAString(r.IATACompania))
+		airlineIATASource := ""
 		airlineICAO := strings.ToUpper(cleanAENAString(r.OACICompania))
 		if airlineICAO == "" {
 			airlineICAO = strings.ToUpper(cleanAENAString(r.Compania))
 		}
 		airlineName := cleanAENAString(r.NombreCompania)
 
+		// Preserve primary source identity for FlightCode; recover missing IATA alias conservatively from codigosCompania (H3).
 		flightCode := flightNum
 		if airlineIATA != "" && flightNum != "" {
 			flightCode = airlineIATA + flightNum
 		} else if airlineICAO != "" && flightNum != "" {
 			flightCode = airlineICAO + flightNum
+		}
+		if airlineIATA == "" && airlineICAO != "" {
+			if rec := recoverIATAFromCodigosCompania(r.CodigosCompania, airlineICAO); rec != "" {
+				airlineIATA = rec
+				airlineIATASource = "codigos_compania"
+			}
 		}
 
 		rawStatus := strings.ToUpper(cleanAENAString(r.Estado))
@@ -492,36 +760,67 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 		}
 
 		f := Flight{
-			FlightCode:       flightCode,
-			AirlineIATA:      airlineIATA,
-			AirlineICAO:      airlineICAO,
-			AirlineName:      airlineName,
-			FlightNumber:     flightNum,
-			Direction:        expectedDirection,
-			AirportIATA:      ap.IATA,
-			AirportName:      ap.Name,
-			Timezone:         ap.Timezone,
-			OtherAirportIATA: strings.ToUpper(cleanAENAString(r.IATAOtro)),
-			OtherCity:        cleanAENAString(r.CiudadIATAOtro),
-			Date:             schedTime.Format("2006-01-02"),
-			ScheduledTime:    schedTime.Format("15:04"),
-			ScheduledAt:      schedTime.Format(time.RFC3339),
-			Status:           status,
-			StatusLabel:      statusLabel,
-			RawStatus:        rawStatus,
-			KnownStatus:      known,
-			Terminal:         cleanAENAString(r.Terminal),
-			Aircraft:         strings.ToUpper(cleanAENAString(r.TipoAeronave)),
-			CodeshareIATAs:   splitCleanCSV(r.IATAsCompaniaSecundarios),
-			CodeshareICAOs:   splitCleanCSV(r.OACIsCompaniaSecundarios),
+			FlightCode:        flightCode,
+			AirlineIATA:       airlineIATA,
+			AirlineIATASource: airlineIATASource,
+			AirlineICAO:       airlineICAO,
+			AirlineName:       airlineName,
+			FlightNumber:      flightNum,
+			Direction:         expectedDirection,
+			AirportIATA:       ap.IATA,
+			AirportName:       ap.Name,
+			Timezone:          ap.Timezone,
+			OtherAirportIATA:  strings.ToUpper(cleanAENAString(r.IATAOtro)),
+			OtherCity:         cleanAENAString(r.CiudadIATAOtro),
+			Date:              schedTime.Format("2006-01-02"),
+			ScheduledTime:     schedTime.Format("15:04"),
+			ScheduledAt:       schedTime.Format(time.RFC3339),
+			Status:            status,
+			StatusLabel:       statusLabel,
+			RawStatus:         rawStatus,
+			KnownStatus:       known,
+			Terminal:          cleanAENAString(r.Terminal),
+			Aircraft:          strings.ToUpper(cleanAENAString(r.TipoAeronave)),
+			CodeshareIATAs:    splitCleanCSV(r.IATAsCompaniaSecundarios),
+			CodeshareICAOs:    splitCleanCSV(r.OACIsCompaniaSecundarios),
+		}
+		if schedAmb {
+			f.AmbiguousLocalTime = true
+			f.QualityNotes = appendUniqueString(f.QualityNotes, "ambiguous_dst_fold_scheduled")
+			ambiguousLocalCount++
 		}
 
-		if estTime, okEst := parseAENADateTime(r.FechaEstimada, r.HoraEstimada, loc); okEst {
-			f.EstimatedDate = estTime.Format("2006-01-02")
-			f.EstimatedTime = estTime.Format("15:04")
-			f.EstimatedAt = estTime.Format(time.RFC3339)
-			delay := int(math.Round(estTime.Sub(schedTime).Minutes()))
-			f.DelayMinutes = &delay
+		hasEstInput := cleanAENAString(r.FechaEstimada) != "" || cleanAENAString(r.HoraEstimada) != ""
+		if hasEstInput {
+			estTime, okEst, estAmb := parseAENADateTime(r.FechaEstimada, r.HoraEstimada, loc)
+			if !okEst {
+				invalidEstCount++
+				f.QualityNotes = appendUniqueString(f.QualityNotes, "invalid_estimated_local_time_omitted")
+			} else {
+				f.EstimatedDate = estTime.Format("2006-01-02")
+				f.EstimatedTime = estTime.Format("15:04")
+				f.EstimatedAt = estTime.Format(time.RFC3339)
+				if estAmb {
+					f.AmbiguousLocalTime = true
+					f.QualityNotes = appendUniqueString(f.QualityNotes, "ambiguous_dst_fold_estimated")
+					if !schedAmb {
+						ambiguousLocalCount++
+					}
+				}
+				if !schedAmb && !estAmb {
+					diff := estTime.Sub(schedTime)
+					secs := int64(diff / time.Second)
+					if diff < -12*time.Hour {
+						// Flag obvious same-date midnight contradiction (M4) without silently shifting dates.
+						extremeNegativeDelayCount++
+						f.QualityNotes = appendUniqueString(f.QualityNotes, "estimated_before_scheduled_over_12h")
+					}
+					delay := int(math.Round(diff.Minutes()))
+					f.DelayMinutes = &delay
+					f.delaySeconds = secs
+					f.hasDelaySeconds = true
+				}
+			}
 		}
 
 		if expectedDirection == "departure" {
@@ -550,11 +849,37 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 			}
 		}
 
+		// H2: Reconcile repeated identical marketing flight keys before filtering/limiting/aggregating.
+		key := marketingFlightKey{
+			airport:   f.AirportIATA,
+			direction: f.Direction,
+			date:      f.Date,
+			schedTime: f.ScheduledTime,
+			otherIATA: f.OtherAirportIATA,
+			code:      f.FlightCode,
+		}
+		if idx, exists := dedupIdx[key]; exists {
+			existing := out[idx]
+			var merged Flight
+			var conflict bool
+			if flightRichnessScore(f) > flightRichnessScore(existing) {
+				merged, conflict = mergeFlightRecord(f, existing)
+			} else {
+				merged, conflict = mergeFlightRecord(existing, f)
+			}
+			out[idx] = merged
+			duplicatesReconciled++
+			if conflict {
+				conflictingDupEstCount++
+			}
+			continue
+		}
+		dedupIdx[key] = len(out)
 		out = append(out, f)
 	}
 
 	if len(raw) > 0 && len(out) == 0 {
-		return nil, nil, &UpstreamError{Message: fmt.Sprintf("AENA returned %d rows for %s (%s) but none matched expected metadata/timestamps", len(raw), ap.IATA, expectedDirection)}
+		return nil, 0, nil, &UpstreamError{Message: fmt.Sprintf("AENA returned %d rows for %s (%s) but none matched expected metadata/timestamps", len(raw), ap.IATA, expectedDirection)}
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -565,24 +890,46 @@ func normalizeFlights(ap Airport, expectedFlightType string, raw []rawFlight) ([
 	})
 
 	var warnings []string
+	if duplicatesReconciled > 0 {
+		warnings = append(warnings, fmt.Sprintf("reconciled %d overlapping duplicate marketing-flight row(s) from AENA", duplicatesReconciled))
+	}
+	if conflictingDupEstCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d reconciled flight(s) had conflicting estimated times across duplicate AENA rows (alternative_estimated_at preserved)", conflictingDupEstCount))
+	}
 	if mismatchedMeta > 0 {
 		warnings = append(warnings, fmt.Sprintf("ignored %d row(s) whose airport or direction contradicted query %s/%s", mismatchedMeta, ap.IATA, expectedFlightType))
 	}
 	if skippedInvalidTS > 0 {
-		warnings = append(warnings, fmt.Sprintf("skipped %d row(s) with unparseable scheduled date/time", skippedInvalidTS))
+		warnings = append(warnings, fmt.Sprintf("skipped %d row(s) with unparseable or nonexistent local scheduled date/time", skippedInvalidTS))
+	}
+	if invalidEstCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("omitted %d invalid or nonexistent local estimated time(s)", invalidEstCount))
+	}
+	if ambiguousLocalCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d flight(s) fell inside an ambiguous DST local-time fold (delay_minutes omitted)", ambiguousLocalCount))
+	}
+	if extremeNegativeDelayCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d flight(s) have estimated time more than 12h before scheduled time on supplied date (possible midnight date mismatch)", extremeNegativeDelayCount))
 	}
 	if unknownStatusCount > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d flight(s) have unmapped AENA status codes (status=unknown, raw_status preserved)", unknownStatusCount))
 	}
 
-	return out, warnings, nil
+	return out, duplicatesReconciled, warnings, nil
 }
 
-func isFlightDelayed(f Flight) bool {
+func isFlightMeasuredDelayed15m(f Flight) bool {
+	if f.Status == "cancelled" || f.Status == "diverted" {
+		return false
+	}
+	return f.hasDelaySeconds && f.delaySeconds >= delayedThresholdSeconds
+}
+
+func isFlightDelayedForFilter(f Flight) bool {
 	if f.Status == "delayed" {
 		return true
 	}
-	return f.DelayMinutes != nil && *f.DelayMinutes >= delayedThresholdMinutes
+	return isFlightMeasuredDelayed15m(f)
 }
 
 // filterFlights applies all BoardOptions filters cleanly and returns (matchingTotal, sliced).
@@ -636,7 +983,7 @@ func filterFlights(flights []Flight, opts BoardOptions) (int, []Flight) {
 		if statusNorm != "" && f.Status != statusNorm {
 			continue
 		}
-		if opts.DelayedOnly && !isFlightDelayed(f) {
+		if opts.DelayedOnly && !isFlightDelayedForFilter(f) {
 			continue
 		}
 		matched = append(matched, f)
@@ -657,19 +1004,28 @@ func stripLeadingZeros(digits string) string {
 	return trimmed
 }
 
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
+// parseDigitsAndSuffix splits a flight number tail like "0415S" into ("415", "S")
+// or "0339" into ("339", ""). Returns ok=false if there are no leading digits (M1).
+func parseDigitsAndSuffix(s string) (digits, suffix string, ok bool) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
+	if i == 0 {
+		return "", "", false
+	}
+	tail := s[i:]
+	for j := 0; j < len(tail); j++ {
+		if tail[j] < 'A' || tail[j] > 'Z' {
+			return "", "", false
 		}
 	}
-	return true
+	return stripLeadingZeros(s[:i]), tail, true
 }
 
-func splitFlightQuery(raw string) (prefix, num string) {
+// splitFlightQuery parses a user flight query into (airlinePrefix, normalizedDigits, suffix, rawClean) (M1).
+// Supports IATA 2-char (IB, FR, U2, 2W), ICAO 3-letter (IBE, RYR, ASL), leading zeros, and trailing letter suffixes (IB415S == IB0415S == IBE0415S).
+func splitFlightQuery(raw string) (prefix, digits, suffix, rawClean string) {
 	var b strings.Builder
 	for _, r := range strings.ToUpper(strings.TrimSpace(raw)) {
 		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
@@ -678,43 +1034,43 @@ func splitFlightQuery(raw string) (prefix, num string) {
 	}
 	s := b.String()
 	if s == "" {
-		return "", ""
+		return "", "", "", ""
 	}
-	if isAllDigits(s) {
-		return "", stripLeadingZeros(s)
+	if d, suf, ok := parseDigitsAndSuffix(s); ok {
+		return "", d, suf, s
 	}
-	// Standard airline designators:
-	// - 3 letters (ICAO, e.g. IBE339, RYR8345)
-	// - 2 letters (IATA, e.g. IB339, FR8345, UX1676)
-	// - 2 alphanumeric chars with at least 1 letter (IATA like U2, V7, 2W, 3O)
-	if len(s) >= 4 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z' && s[2] >= 'A' && s[2] <= 'Z' && isAllDigits(s[3:]) {
-		return s[:3], stripLeadingZeros(s[3:])
+	if len(s) >= 4 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z' && s[2] >= 'A' && s[2] <= 'Z' {
+		if d, suf, ok := parseDigitsAndSuffix(s[3:]); ok {
+			return s[:3], d, suf, s
+		}
 	}
-	if len(s) >= 3 && isAllDigits(s[2:]) && ((s[0] >= 'A' && s[0] <= 'Z') || (s[1] >= 'A' && s[1] <= 'Z')) {
-		return s[:2], stripLeadingZeros(s[2:])
+	if len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[1] >= 'A' && s[1] <= 'Z')) {
+		if d, suf, ok := parseDigitsAndSuffix(s[2:]); ok {
+			return s[:2], d, suf, s
+		}
 	}
-	return "", s
+	return "", "", "", s
 }
 
-// MatchesFlightQuery matches user flight queries like "IB339", "IB0339", "IBE339", "IB 339", or "339".
+// MatchesFlightQuery matches flight queries like "IB339", "IB0339", "IBE339", "IB415S", "IBE0415S", "JU7473", or "339" (H3, M1).
 func MatchesFlightQuery(f Flight, query string) bool {
-	prefix, num := splitFlightQuery(query)
-	if num == "" {
+	prefix, qDigits, qSuffix, rawClean := splitFlightQuery(query)
+	if rawClean == "" {
 		return false
 	}
-	fNum := stripLeadingZeros(f.FlightNumber)
-	if prefix == "" {
-		if isAllDigits(num) && isAllDigits(f.FlightNumber) {
-			return fNum == num
+	fDigits, fSuffix, fParsed := parseDigitsAndSuffix(strings.ToUpper(f.FlightNumber))
+	if qDigits != "" && fParsed {
+		if fDigits == qDigits && fSuffix == qSuffix {
+			if prefix == "" {
+				return true
+			}
+			if f.AirlineIATA == prefix || f.AirlineICAO == prefix {
+				return true
+			}
 		}
-		return strings.EqualFold(f.FlightCode, num)
+		return false
 	}
-	if isAllDigits(f.FlightNumber) && fNum == num {
-		if f.AirlineIATA == prefix || f.AirlineICAO == prefix {
-			return true
-		}
-	}
-	return strings.EqualFold(f.FlightCode, prefix+num) && (f.AirlineIATA == prefix || f.AirlineICAO == prefix)
+	return strings.EqualFold(f.FlightCode, rawClean)
 }
 
 func computeDirectionStats(flights []Flight, date string) DirectionStats {
@@ -733,14 +1089,19 @@ func computeDirectionStats(flights []Flight, date string) DirectionStats {
 		if f.Terminal != "" {
 			stats.ByTerminal[f.Terminal]++
 		}
-		if isFlightDelayed(f) {
-			stats.DelayedCount++
-		}
 		if f.Status == "cancelled" {
 			stats.CancelledCount++
+			continue
 		}
 		if f.Status == "diverted" {
 			stats.DivertedCount++
+			continue
+		}
+		if f.Status == "delayed" {
+			stats.ReportedDelayedStatusCount++
+		}
+		if isFlightMeasuredDelayed15m(f) {
+			stats.Delayed15MinCount++
 		}
 		if f.DelayMinutes != nil {
 			d := *f.DelayMinutes

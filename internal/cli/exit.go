@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/AbrahamCete/aena-cli/internal/aena"
 )
@@ -32,6 +33,11 @@ type cliErrorBody struct {
 	Candidates   []aena.AmbiguousCandidate `json:"candidates,omitempty"`
 }
 
+// WriteError emits a classified error in JSON or human mode and returns the exit code.
+func WriteError(stderr io.Writer, human bool, err error) int {
+	return writeError(stderr, human, err)
+}
+
 func writeError(stderr io.Writer, human bool, err error) int {
 	code, body := classifyError(err)
 	if human {
@@ -52,8 +58,35 @@ func writeError(stderr io.Writer, human bool, err error) int {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(cliErrorEnvelope{Error: body})
-	_, _ = stderr.Write(buf.Bytes())
+	// L2: Escape DEL, C1, BiDi, and Unicode line/paragraph controls in serialized JSON
+	// so decoded JSON strings remain identical while raw stderr stays terminal/log safe.
+	_, _ = stderr.Write(escapeJSONDisplayControls(buf.Bytes()))
 	return code
+}
+
+func escapeJSONDisplayControls(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRune(raw[i:])
+		if shouldEscapeDisplayRune(r) {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.Write(raw[i : i+size])
+		}
+		i += size
+	}
+	return out.Bytes()
+}
+
+func shouldEscapeDisplayRune(r rune) bool {
+	return r == 0x7f ||
+		(r >= 0x80 && r <= 0x9f) ||
+		r == 0x061c ||
+		r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x2028 || r == 0x2029
 }
 
 func classifyError(err error) (int, cliErrorBody) {

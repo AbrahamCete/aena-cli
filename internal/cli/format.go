@@ -121,11 +121,14 @@ func renderBoardHuman(w io.Writer, b *aena.FlightBoard) error {
 		otherHeader = "ORIGIN"
 		locHeader = "BELT"
 	}
-	fmt.Fprintf(&buf, "%s — %s (%s / %s, %s) [%s]\n",
-		title, sanitizeText(b.Airport.Name), sanitizeText(b.Airport.IATA), sanitizeText(b.Airport.ICAO), sanitizeText(b.Airport.Timezone), sanitizeText(b.ScheduleWindow))
-	fmt.Fprintf(&buf, "Showing %d of %d matching flights", b.Count, b.TotalMatching)
+	fmt.Fprintf(&buf, "%s — %s (%s / %s, %s) [%s, %s]\n",
+		title, sanitizeText(b.Airport.Name), sanitizeText(b.Airport.IATA), sanitizeText(b.Airport.ICAO), sanitizeText(b.Airport.Timezone), sanitizeText(b.ScheduleWindow), sanitizeText(b.Coverage))
+	fmt.Fprintf(&buf, "Showing %d of %d visible marketing flights", b.Count, b.TotalMatching)
 	if b.FilterDate != "" {
 		fmt.Fprintf(&buf, " (date %s)", sanitizeText(b.FilterDate))
+	}
+	if b.RetrievedAt != "" {
+		fmt.Fprintf(&buf, " | retrieved %s", sanitizeText(b.RetrievedAt))
 	}
 	fmt.Fprintln(&buf)
 	for _, warn := range b.Warnings {
@@ -148,6 +151,9 @@ func renderBoardHuman(w io.Writer, b *aena.FlightBoard) error {
 		if !f.KnownStatus && f.RawStatus != "" {
 			statusTxt = fmt.Sprintf("unknown (%s)", sanitizeText(f.RawStatus))
 		}
+		if f.ConflictingEstimates || f.AmbiguousLocalTime {
+			statusTxt += " *"
+		}
 		fmt.Fprintf(&buf, "%-10s  %-5s  %-5s  %6s  %-8s  %-18s  %-18s  %-4s  %-6s  %s\n",
 			sanitizeText(f.Date),
 			sanitizeText(f.ScheduledTime),
@@ -167,8 +173,8 @@ func renderBoardHuman(w io.Writer, b *aena.FlightBoard) error {
 
 func renderFlightSearchHuman(w io.Writer, res *aena.FlightSearchResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "Flight %s at %s (%s, %s) — %d match(es) [%s]\n",
-		sanitizeText(res.Query), sanitizeText(res.Airport.Name), sanitizeText(res.Airport.IATA), sanitizeText(res.Airport.Timezone), res.Count, sanitizeText(res.ScheduleWindow))
+	fmt.Fprintf(&buf, "Flight %s at %s (%s, %s) — %d match(es) [%s, %s]\n",
+		sanitizeText(res.Query), sanitizeText(res.Airport.Name), sanitizeText(res.Airport.IATA), sanitizeText(res.Airport.Timezone), res.Count, sanitizeText(res.ScheduleWindow), sanitizeText(res.Coverage))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
@@ -181,10 +187,16 @@ func renderFlightSearchHuman(w io.Writer, res *aena.FlightSearchResult) error {
 			route = fmt.Sprintf("%s (%s) -> %s", fallbackDash(f.OtherAirportIATA), fallbackDash(f.OtherCity), sanitizeText(f.AirportIATA))
 		}
 		fmt.Fprintf(&buf, "Flight:     %s (%s) | %s\n", sanitizeText(f.FlightCode), fallbackDash(f.AirlineName), sanitizeText(f.Direction))
+		if f.AirlineIATASource != "" && f.AirlineIATA != "" {
+			fmt.Fprintf(&buf, "Alias:      IATA %s (from %s) | ICAO %s\n", sanitizeText(f.AirlineIATA), sanitizeText(f.AirlineIATASource), fallbackDash(f.AirlineICAO))
+		}
 		fmt.Fprintf(&buf, "Route:      %s\n", route)
 		fmt.Fprintf(&buf, "Scheduled:  %s\n", sanitizeText(f.ScheduledAt))
 		if f.EstimatedAt != "" {
 			fmt.Fprintf(&buf, "Estimated:  %s (%s)\n", sanitizeText(f.EstimatedAt), formatDelay(f.DelayMinutes))
+		}
+		if len(f.AlternativeEstimatedAt) > 0 {
+			fmt.Fprintf(&buf, "Alt Est.:   %s (conflicting duplicate AENA row)\n", sanitizeText(strings.Join(f.AlternativeEstimatedAt, ", ")))
 		}
 		statusLine := sanitizeText(f.StatusLabel)
 		if f.RawStatus != "" {
@@ -215,6 +227,9 @@ func renderFlightSearchHuman(w io.Writer, res *aena.FlightSearchResult) error {
 				fmt.Fprintf(&buf, "Belt:       %s | Hall: %s\n", beltStr, hallStr)
 			}
 		}
+		if len(f.QualityNotes) > 0 {
+			fmt.Fprintf(&buf, "Notes:      %s\n", sanitizeText(strings.Join(f.QualityNotes, ", ")))
+		}
 	}
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -222,9 +237,10 @@ func renderFlightSearchHuman(w io.Writer, res *aena.FlightSearchResult) error {
 
 func renderStatusHuman(w io.Writer, st *aena.AirportStatus) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "Airport Status — %s (%s / %s, %s)\n",
+	fmt.Fprintf(&buf, "Airport Status (rolling snapshot) — %s (%s / %s, %s)\n",
 		sanitizeText(st.Airport.Name), sanitizeText(st.Airport.IATA), sanitizeText(st.Airport.ICAO), sanitizeText(st.Airport.Timezone))
-	fmt.Fprintf(&buf, "Date:        %s | Total flights: %d\n", sanitizeText(st.Date), st.TotalFlights)
+	fmt.Fprintf(&buf, "Date:        %s | Visible marketing flights: %d | Window: %s | Retrieved: %s\n",
+		sanitizeText(st.Date), st.TotalFlights, sanitizeText(st.ScheduleWindow), sanitizeText(st.RetrievedAt))
 	for _, warn := range st.Warnings {
 		fmt.Fprintf(&buf, "Warning:     %s\n", sanitizeText(warn))
 	}
@@ -243,8 +259,8 @@ func writeDirStats(buf *bytes.Buffer, label string, s aena.DirectionStats) {
 	if s.MaxDelayMinutes != nil {
 		maxStr = fmt.Sprintf("%+dm", *s.MaxDelayMinutes)
 	}
-	fmt.Fprintf(buf, "\n%s: %d total | delayed (>=15m): %d | cancelled: %d | diverted: %d | avg delay: %s | max delay: %s (n=%d)\n",
-		label, s.Total, s.DelayedCount, s.CancelledCount, s.DivertedCount, avgStr, maxStr, s.WithDelayData)
+	fmt.Fprintf(buf, "\n%s: %d visible | delayed >=15m: %d | status delayed: %d | cancelled: %d | diverted: %d | avg delay: %s | max delay: %s (n=%d)\n",
+		label, s.Total, s.Delayed15MinCount, s.ReportedDelayedStatusCount, s.CancelledCount, s.DivertedCount, avgStr, maxStr, s.WithDelayData)
 	if len(s.ByTerminal) > 0 {
 		fmt.Fprintf(buf, "  Terminals: %s\n", formatCountMap(s.ByTerminal))
 	}

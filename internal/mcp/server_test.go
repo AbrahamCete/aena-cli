@@ -159,15 +159,53 @@ func TestMCPDeadlinesCancellationStalledStdoutAndPreIO(t *testing.T) {
 			validInitFrame,
 			`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"aena_departures","arguments":{"airport":"MAD","date":""}}}`,
 			`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"aena_departures","arguments":{"airport":"MAD","date":"2026-02-30"}}}`,
-			`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"aena_flight","arguments":{"airport":"MAD","flight":"IB339","date":""}}}`,
-			`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"aena_airport_status","arguments":{"airport":"MAD","date":"not-a-date"}}}`,
+			`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"aena_departures","arguments":{"airport":"MAD","from":"+1:00"}}}`,
+			`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"aena_departures","arguments":{"airport":"MAD","status":"SCHEDULED"}}}`,
+			`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"aena_departures","arguments":{"airport":"MAD","to":"???"}}}`,
+			`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"aena_flight","arguments":{"airport":"MAD","flight":"IB339","date":""}}}`,
+			`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"aena_flight","arguments":{"airport":"MAD","flight":"!!!"}}}`,
+			`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"aena_airport_status","arguments":{"airport":"MAD","date":"not-a-date"}}}`,
+			`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"aena_list_airports","arguments":{},"_meta":{"progressToken":false}}}`,
+			`{"jsonrpc":"2.0","id":19,"method":"ping","extension":[{"a":1,"a":2}]}`,
+			`{"jsonrpc":"2.0","id":20,"method":"ping","params":{"_meta":{"progressToken":[]}}}`,
+			`{"jsonrpc":"2.0","id":21,"method":"ping","params":{"_meta":{"progressToken":"tok-1"}}}`,
 		}, "\n") + "\n"
 		var out bytes.Buffer
 		if err := ServeStdio(context.Background(), client, "0.1.0-test", strings.NewReader(input), &out); err != nil {
 			t.Fatalf("ServeStdio failed: %v", err)
 		}
 		if hits.Load() != 0 {
-			t.Fatalf("expected 0 HTTP requests on invalid MCP params, got %d", hits.Load())
+			t.Fatalf("expected 0 HTTP requests on invalid MCP params/M7 checks, got %d", hits.Load())
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 13 {
+			t.Fatalf("expected 13 responses, got %d:\n%s", len(lines), out.String())
+		}
+		var envDupCount int
+		byID := map[int]map[string]any{}
+		for _, line := range lines {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(line), &m); err != nil {
+				t.Fatalf("invalid JSON %q: %v", line, err)
+			}
+			if m["id"] == nil {
+				if int(m["error"].(map[string]any)["code"].(float64)) == -32600 {
+					envDupCount++
+				}
+				continue
+			}
+			byID[int(m["id"].(float64))] = m
+		}
+		if envDupCount != 1 {
+			t.Fatalf("M7 expected 1 -32600 for duplicate key in envelope extension, got %d:\n%s", envDupCount, out.String())
+		}
+		for _, id := range []int{10, 11, 12, 13, 14, 15, 16, 17, 18, 20} {
+			if int(byID[id]["error"].(map[string]any)["code"].(float64)) != -32602 {
+				t.Fatalf("id=%d expected -32602, got %+v", id, byID[id])
+			}
+		}
+		if byID[21]["error"] != nil || byID[21]["result"] == nil {
+			t.Fatalf("M7 expected valid string progressToken (id=21) to succeed, got %+v", byID[21])
 		}
 	})
 

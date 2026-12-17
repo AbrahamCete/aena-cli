@@ -2,6 +2,7 @@ package aena
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -195,8 +196,11 @@ func TestClientNormalizationBoardsFlightAndStatus(t *testing.T) {
 		if st.Departures.Total != 4 || st.Arrivals.Total != 1 || st.TotalFlights != 5 {
 			t.Fatalf("unexpected totals: %+v", st)
 		}
-		if st.Departures.DelayedCount != 2 || st.Departures.WithDelayData != 3 || st.Departures.MaxDelayMinutes == nil || *st.Departures.MaxDelayMinutes != 160 {
+		if st.Departures.Delayed15MinCount != 2 || st.Departures.WithDelayData != 3 || st.Departures.MaxDelayMinutes == nil || *st.Departures.MaxDelayMinutes != 160 {
 			t.Fatalf("unexpected departure delay stats: %+v", st.Departures)
+		}
+		if st.Coverage != "rolling_window_snapshot" || st.CountingUnit != "marketing_flight_codes" || len(st.Warnings) == 0 {
+			t.Fatalf("expected rolling snapshot metadata and warning: %+v", st)
 		}
 		if st.Arrivals.MaxDelayMinutes == nil || *st.Arrivals.MaxDelayMinutes != 421 {
 			t.Fatalf("unexpected arrival delay stats: %+v", st.Arrivals)
@@ -345,12 +349,266 @@ func TestClientSecurityValidationAndResilience(t *testing.T) {
 		if v, err := ParseExactJSONInt64([]byte("1e2")); err != nil || v != 100 {
 			t.Fatalf("1e2 failed: %d %v", v, err)
 		}
-		for _, bad := range []string{"1e20", "500.0000000000000001", "-1e-500", "+1", `"1"`} {
+		for _, bad := range []string{"1e20", "500.0000000000000001", "-1e-500", "+1", `"1"`, "01", "1.", "1_0.0"} {
 			if v, err := ParseExactJSONInt64([]byte(bad)); err == nil {
 				t.Fatalf("expected error for %s, got %d", bad, v)
 			}
 		}
 	})
+}
+
+func TestClientAuditRegressions(t *testing.T) {
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	}
+
+	t.Run("H1 out-of-horizon date returns NotFoundError while empty in-horizon returns 0", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pagename") == "AENA_InfoAeropuertos" {
+				_, _ = w.Write([]byte(sampleAirportsJSON))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		t.Cleanup(srv.Close)
+		client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0), WithNowFunc(fixedNow))
+
+		for _, d := range []string{"2026-12-16", "2027-01-30"} {
+			_, err := client.AirportStatus(context.Background(), "MAD", d)
+			var nf *NotFoundError
+			if !errors.As(err, &nf) {
+				t.Fatalf("date %s expected NotFoundError, got %v", d, err)
+			}
+		}
+		// Empty airport inside horizon (RJ2 today) returns 0 flights cleanly with rolling warning.
+		st, err := client.AirportStatus(context.Background(), "RJ2", "2026-12-17")
+		if err != nil || st.TotalFlights != 0 || st.Coverage != "rolling_window_snapshot" {
+			t.Fatalf("RJ2 in-horizon empty status failed: err=%v st=%+v", err, st)
+		}
+	})
+
+	t.Run("H2 overlapping marketing keys reconciled and conflicting estimates flagged", func(t *testing.T) {
+		raw := `[
+			{"numVuelo":"025","iataAena":"MAD","fecha":"19/12/2026","horaProgramada":"03:05:00","fechaEstimada":"19/12/2026","horaEstimada":"03:05:00","iataOtro":"VVI","estado":"","tipoVuelo":"S","terminal":"","tipoAeronave":"788","ciudadIataOtro":"SANTA CRUZ","compania":"AEA","iataCompania":"UX","oaciCompania":"AEA","nombreCompania":"Air Europa"},
+			{"numVuelo":"025","iataAena":"MAD","fecha":"19/12/2026","horaProgramada":"03:05:00","fechaEstimada":"19/12/2026","horaEstimada":"03:05:00","iataOtro":"VVI","estado":"SCH","tipoVuelo":"S","terminal":"T1","tipoAeronave":"B788","ciudadIataOtro":"SANTA CRUZ","compania":"AEA","iataCompania":"UX","oaciCompania":"AEA","nombreCompania":"Air Europa"},
+			{"numVuelo":"3133","iataAena":"MAD","fecha":"19/12/2026","horaProgramada":"08:50:00","fechaEstimada":"19/12/2026","horaEstimada":"08:55:00","iataOtro":"AGP","estado":"SCH","tipoVuelo":"S","terminal":"T4","tipoAeronave":"A320","ciudadIataOtro":"MALAGA","compania":"VLG","iataCompania":"VY","oaciCompania":"VLG","nombreCompania":"Vueling"},
+			{"numVuelo":"3133","iataAena":"MAD","fecha":"19/12/2026","horaProgramada":"08:50:00","fechaEstimada":"19/12/2026","horaEstimada":"08:50:00","iataOtro":"AGP","estado":"","tipoVuelo":"S","terminal":"T4","tipoAeronave":"320","ciudadIataOtro":"MALAGA","compania":"VLG","iataCompania":"VY","oaciCompania":"VLG","nombreCompania":"Vueling"}
+		]`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pagename") == "AENA_InfoAeropuertos" {
+				_, _ = w.Write([]byte(sampleAirportsJSON))
+				return
+			}
+			_, _ = w.Write([]byte(raw))
+		}))
+		t.Cleanup(srv.Close)
+		client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0), WithNowFunc(fixedNow))
+
+		board, err := client.Departures(context.Background(), "MAD", BoardOptions{Date: "2026-12-19"})
+		if err != nil {
+			t.Fatalf("Departures failed: %v", err)
+		}
+		if board.Count != 2 || board.DuplicatesReconciled != 2 {
+			t.Fatalf("expected 2 reconciled flights and 2 duplicates_reconciled, got count=%d dups=%d", board.Count, board.DuplicatesReconciled)
+		}
+		if board.Flights[0].Aircraft != "B788" || board.Flights[0].Terminal != "T1" || board.Flights[0].DuplicateRowsMerged != 1 {
+			t.Fatalf("expected richer UX025 record selected: %+v", board.Flights[0])
+		}
+		if !board.Flights[1].ConflictingEstimates || len(board.Flights[1].AlternativeEstimatedAt) != 1 {
+			t.Fatalf("expected conflicting estimate flagged on VY3133: %+v", board.Flights[1])
+		}
+	})
+
+	t.Run("H3 recovered IATA alias from codigosCompania and M1 flight suffix normalization", func(t *testing.T) {
+		raw := `[
+			{"numVuelo":"7473","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"14:45:00","fechaEstimada":"17/12/2026","horaEstimada":"14:45:00","iataOtro":"VGO","estado":"SCH","tipoVuelo":"S","codigosCompania":"JU,ASL,JU,ASL,ASL,ASL","terminal":"T1","tipoAeronave":"A320","ciudadIataOtro":"VIGO","compania":"ASL","iataCompania":"","oaciCompania":"","nombreCompania":"Air Serbia"},
+			{"numVuelo":"0415S","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"14:55:00","fechaEstimada":"17/12/2026","horaEstimada":"14:55:00","iataOtro":"BCN","estado":"SCH","tipoVuelo":"S","terminal":"T4","tipoAeronave":"A320","ciudadIataOtro":"BARCELONA","compania":"IBE","iataCompania":"IB","oaciCompania":"IBE","nombreCompania":"Iberia"},
+			{"numVuelo":"0415","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"14:55:00","fechaEstimada":"17/12/2026","horaEstimada":"14:55:00","iataOtro":"BCN","estado":"SCH","tipoVuelo":"S","terminal":"T4","tipoAeronave":"A320","ciudadIataOtro":"BARCELONA","compania":"IBE","iataCompania":"IB","oaciCompania":"IBE","nombreCompania":"Iberia"}
+		]`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pagename") == "AENA_InfoAeropuertos" {
+				_, _ = w.Write([]byte(sampleAirportsJSON))
+				return
+			}
+			_, _ = w.Write([]byte(raw))
+		}))
+		t.Cleanup(srv.Close)
+		client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0), WithNowFunc(fixedNow))
+
+		// H3: both JU7473 and ASL7473 match, plus --airline JU works!
+		for _, q := range []string{"JU7473", "ASL7473"} {
+			res, err := client.Flight(context.Background(), "MAD", q, FlightQueryOptions{Type: "departures"})
+			if err != nil || res.Count != 1 || res.Flights[0].AirlineIATA != "JU" || res.Flights[0].AirlineIATASource != "codigos_compania" {
+				t.Fatalf("H3 flight %q failed: err=%v res=%+v", q, err, res)
+			}
+		}
+		b, err := client.Departures(context.Background(), "MAD", BoardOptions{Airline: "JU"})
+		if err != nil || b.Count != 1 {
+			t.Fatalf("H3 --airline JU failed: err=%v count=%d", err, b.Count)
+		}
+
+		// M1: IB415S, IB0415S, IBE0415S match ONLY IB0415S (never IB0415).
+		for _, q := range []string{"IB415S", "IB0415S", "IBE0415S"} {
+			res, err := client.Flight(context.Background(), "MAD", q, FlightQueryOptions{Type: "departures"})
+			if err != nil || res.Count != 1 || res.Flights[0].FlightCode != "IB0415S" {
+				t.Fatalf("M1 suffix query %q failed: err=%v res=%+v", q, err, res)
+			}
+		}
+		resPlain, err := client.Flight(context.Background(), "MAD", "IB415", FlightQueryOptions{Type: "departures"})
+		if err != nil || resPlain.Count != 1 || resPlain.Flights[0].FlightCode != "IB0415" {
+			t.Fatalf("M1 plain IB415 matched suffix: err=%v res=%+v", err, resPlain)
+		}
+	})
+
+	t.Run("M3 signed clock and punctuation-only queries fail pre-IO", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+		}))
+		t.Cleanup(srv.Close)
+		client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0))
+
+		for _, badTime := range []string{"+1:00", "01:-0", "-0:59", "01:+2"} {
+			if _, err := ValidateClockTime(badTime); err == nil {
+				t.Fatalf("expected error for signed clock %q", badTime)
+			}
+		}
+		if _, err := client.Departures(context.Background(), "!!!", BoardOptions{}); err == nil {
+			t.Fatal("expected ValidationError for punctuation-only airport")
+		}
+		if _, err := client.Flight(context.Background(), "MAD", "!!!", FlightQueryOptions{}); err == nil {
+			t.Fatal("expected ValidationError for punctuation-only flight")
+		}
+		if _, err := client.Departures(context.Background(), "MAD", BoardOptions{OtherAirport: "???"}); err == nil {
+			t.Fatal("expected ValidationError for punctuation-only OtherAirport")
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP calls for M3 invalid inputs, got %d", hits.Load())
+		}
+	})
+
+	t.Run("M4 nonexistent DST gap rejected, autumn fold omits delay, M5 exact 900s and cancelled excluded from delay", func(t *testing.T) {
+		raw := `[
+			{"numVuelo":"100","iataAena":"MAD","fecha":"29/03/2026","horaProgramada":"02:30:00","fechaEstimada":"29/03/2026","horaEstimada":"03:40:00","iataOtro":"BCN","estado":"SCH","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+			{"numVuelo":"101","iataAena":"MAD","fecha":"25/10/2026","horaProgramada":"02:10:00","fechaEstimada":"25/10/2026","horaEstimada":"02:25:00","iataOtro":"BCN","estado":"SCH","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+			{"numVuelo":"102","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:14:30","iataOtro":"BCN","estado":"HOR","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+			{"numVuelo":"103","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"12:02:00","iataOtro":"BCN","estado":"RET","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"},
+			{"numVuelo":"104","iataAena":"MAD","fecha":"17/12/2026","horaProgramada":"12:00:00","fechaEstimada":"17/12/2026","horaEstimada":"17:35:00","iataOtro":"BCN","estado":"CAN","tipoVuelo":"S","compania":"IBE","iataCompania":"IB"}
+		]`
+		var parsed []rawFlight
+		_ = decodeRawFlightsForTest(t, raw, &parsed)
+		ap := Airport{IATA: "MAD", ICAO: "LEMD", Timezone: tzMadrid}
+		flights, _, warnings, err := normalizeFlights(ap, "S", parsed)
+		if err != nil {
+			t.Fatalf("normalizeFlights failed: %v", err)
+		}
+		// IB100 (nonexistent 29/03 02:30) skipped -> 4 flights left.
+		if len(flights) != 4 || len(warnings) == 0 {
+			t.Fatalf("expected 4 flights (nonexistent DST gap skipped) and warnings, got %d %v", len(flights), warnings)
+		}
+		// IB101 (autumn fold 25/10 02:10) has AmbiguousLocalTime=true and DelayMinutes=nil.
+		var foundFold bool
+		for _, f := range flights {
+			if f.FlightCode == "IB101" {
+				foundFold = true
+				if !f.AmbiguousLocalTime || f.DelayMinutes != nil {
+					t.Fatalf("expected autumn fold IB101 to omit DelayMinutes: %+v", f)
+				}
+			}
+		}
+		if !foundFold {
+			t.Fatal("IB101 not found")
+		}
+		// M5: on 2026-12-17: IB102 (+14m30s = 870s < 900s), IB103 (RET +2m), IB104 (CAN +335m excluded from delay stats).
+		st := computeDirectionStats(flights, "2026-12-17")
+		if st.Delayed15MinCount != 0 || st.ReportedDelayedStatusCount != 1 || st.CancelledCount != 1 || st.WithDelayData != 2 {
+			t.Fatalf("M5 stats mismatch: %+v", st)
+		}
+	})
+
+	t.Run("L1 Unicode localhost, unbracketed IPv6, cross-scheme redirect, NBSP body, L3 cache race, L7 NPR/NSR", func(t *testing.T) {
+		for _, bad := range []string{"http://localho\u017ft:9090", "http://::1:8080"} {
+			if _, err := ValidateLoopbackBaseURL(bad); err == nil {
+				t.Fatalf("L1 expected rejection of %q", bad)
+			}
+		}
+
+		// L1: HTTP -> HTTPS scheme redirect blocked on attempt 1 + NBSP-wrapped array rejected.
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			switch r.URL.Query().Get("mode") {
+			case "upgrade":
+				w.Header().Set("Location", "https://"+r.Host+"/target")
+				w.WriteHeader(http.StatusFound)
+			case "nbsp":
+				_, _ = w.Write([]byte("\xc2\xa0[]"))
+			}
+		}))
+		t.Cleanup(srv.Close)
+		client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()), WithRetryDelay(0))
+
+		calls.Store(0)
+		if _, err := client.getJSONArray(context.Background(), srv.URL+"/?mode=upgrade", "test"); err == nil || calls.Load() != 1 {
+			t.Fatalf("L1 cross-scheme redirect should fail without retry: err=%v calls=%d", err, calls.Load())
+		}
+		if _, err := client.getJSONArray(context.Background(), srv.URL+"/?mode=nbsp", "test"); err == nil {
+			t.Fatal("L1 NBSP-wrapped JSON array must be rejected")
+		}
+
+		// L3: earlier 200 still caches even when a later concurrent miss gets 429.
+		req1Started := make(chan struct{})
+		releaseReq1 := make(chan struct{})
+		var reqCount atomic.Int64
+		cacheSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqCount.Add(1)
+			if n == 1 {
+				close(req1Started)
+				<-releaseReq1
+				_, _ = w.Write([]byte(sampleAirportsJSON))
+				return
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		t.Cleanup(cacheSrv.Close)
+		cacheClient := NewClient(WithBaseURL(cacheSrv.URL), WithHTTPClient(cacheSrv.Client()), WithRetryDelay(0))
+		done1 := make(chan error, 1)
+		go func() {
+			_, err := cacheClient.Airports(context.Background(), "")
+			done1 <- err
+		}()
+		<-req1Started
+		if _, err := cacheClient.Airports(context.Background(), ""); err == nil {
+			t.Fatal("expected 429 on req 2")
+		}
+		close(releaseReq1)
+		if err := <-done1; err != nil {
+			t.Fatalf("req 1 failed: %v", err)
+		}
+		// 3rd call must hit the cache (no 3rd HTTP request).
+		if _, err := cacheClient.Airports(context.Background(), ""); err != nil || reqCount.Load() != 2 {
+			t.Fatalf("L3 expected cache hit after earlier success, err=%v reqCount=%d", err, reqCount.Load())
+		}
+
+		// L7: NPR/NSR preserve /route nuance.
+		if _, lbl, ok := NormalizeStatus("NPR"); !ok || lbl != "New gate/route" {
+			t.Fatalf("L7 NPR label got %q", lbl)
+		}
+		if _, lbl, ok := NormalizeStatus("NSR"); !ok || lbl != "New lounge/route" {
+			t.Fatalf("L7 NSR label got %q", lbl)
+		}
+
+		// M6: default HTTP client does not clamp caller-raised deadlines at 25s.
+		defClient := NewClient()
+		if defClient.httpClient.Timeout != 0 {
+			t.Fatalf("M6 expected httpClient.Timeout==0 so caller ctx deadline governs, got %v", defClient.httpClient.Timeout)
+		}
+	})
+}
+
+func decodeRawFlightsForTest(t *testing.T, raw string, dst *[]rawFlight) error {
+	t.Helper()
+	return json.Unmarshal([]byte(raw), dst)
 }
 
 func TestClientLive(t *testing.T) {

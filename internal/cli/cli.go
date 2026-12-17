@@ -46,7 +46,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	switch cmd {
 	case "-h", "--help":
 		if len(rest) > 0 {
-			return writeError(a.Stderr, effectiveHumanFlag(rest), &aena.ValidationError{Message: fmt.Sprintf("unexpected argument %q for %s", rest[0], cmd)})
+			return writeError(a.Stderr, EffectiveHumanFlag(rest), &aena.ValidationError{Message: fmt.Sprintf("unexpected argument %q for %s", rest[0], cmd)})
 		}
 		if err := writeUsage(a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
@@ -69,7 +69,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "mcp":
 		return a.runMCP(ctx, rest)
 	default:
-		return writeError(a.Stderr, effectiveHumanFlag(args), &aena.ValidationError{Message: fmt.Sprintf("unknown command %q (run 'aena help' for usage)", cmd)})
+		return writeError(a.Stderr, EffectiveHumanFlag(args), &aena.ValidationError{Message: fmt.Sprintf("unknown command %q (run 'aena help' for usage)", cmd)})
 	}
 }
 
@@ -81,10 +81,10 @@ func (a *App) runHelp(args []string) int {
 		return ExitOK
 	}
 	if len(args) > 1 {
-		return writeError(a.Stderr, effectiveHumanFlag(args), &aena.ValidationError{Message: "help accepts at most one command name"})
+		return writeError(a.Stderr, EffectiveHumanFlag(args), &aena.ValidationError{Message: "help accepts at most one command name"})
 	}
 	if strings.HasPrefix(args[0], "-") {
-		return writeError(a.Stderr, effectiveHumanFlag(args), &aena.ValidationError{Message: fmt.Sprintf("unknown flag %q for help", args[0])})
+		return writeError(a.Stderr, EffectiveHumanFlag(args), &aena.ValidationError{Message: fmt.Sprintf("unknown flag %q for help", args[0])})
 	}
 	text, ok := commandHelpText(args[0])
 	if !ok {
@@ -97,7 +97,7 @@ func (a *App) runHelp(args []string) int {
 }
 
 func (a *App) runVersion(args []string) int {
-	humanHint := effectiveHumanFlag(args)
+	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("version")
 	var human bool
 	fs.BoolVar(&human, "human", false, "human-readable output")
@@ -122,7 +122,7 @@ func (a *App) runVersion(args []string) int {
 
 func (a *App) runMCP(ctx context.Context, args []string) int {
 	if len(args) > 0 {
-		return writeError(a.Stderr, effectiveHumanFlag(args), &aena.ValidationError{Message: fmt.Sprintf("mcp does not accept arguments (got %q)", args[0])})
+		return writeError(a.Stderr, EffectiveHumanFlag(args), &aena.ValidationError{Message: fmt.Sprintf("mcp does not accept arguments (got %q)", args[0])})
 	}
 	if a.RunMCP == nil {
 		return writeError(a.Stderr, false, fmt.Errorf("MCP server runner is not configured"))
@@ -134,7 +134,7 @@ func (a *App) runMCP(ctx context.Context, args []string) int {
 }
 
 func (a *App) runAirports(ctx context.Context, args []string) int {
-	humanHint := effectiveHumanFlag(args)
+	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("airports")
 	var (
 		search  string
@@ -154,12 +154,18 @@ func (a *App) runAirports(ctx context.Context, args []string) int {
 	if timeout <= 0 {
 		return writeError(a.Stderr, human, &aena.ValidationError{Message: "--timeout must be greater than 0"})
 	}
+	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"search": true}); err != nil {
+		return writeError(a.Stderr, human, err)
+	}
 	if len(pos) > 1 {
 		return writeError(a.Stderr, human, &aena.ValidationError{Message: "airports accepts at most one positional query"})
 	}
 	if len(pos) == 1 {
 		if search != "" {
 			return writeError(a.Stderr, human, &aena.ValidationError{Message: "cannot specify both --search and a positional query"})
+		}
+		if strings.TrimSpace(pos[0]) == "" {
+			return writeError(a.Stderr, human, &aena.ValidationError{Message: "airports search query must not be blank"})
 		}
 		search = pos[0]
 	}
@@ -186,7 +192,7 @@ func (a *App) runAirports(ctx context.Context, args []string) int {
 }
 
 func (a *App) runBoard(ctx context.Context, cmd string, args []string) int {
-	humanHint := effectiveHumanFlag(args)
+	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet(cmd)
 	var (
 		other       string
@@ -202,9 +208,11 @@ func (a *App) runBoard(ctx context.Context, cmd string, args []string) int {
 		human       bool
 		timeout     time.Duration
 	)
+	otherFlag := "to"
 	if cmd == "departures" {
 		fs.StringVar(&other, "to", "", "filter by destination IATA or city")
 	} else {
+		otherFlag = "origin"
 		fs.StringVar(&other, "origin", "", "filter by origin IATA or city")
 	}
 	fs.StringVar(&airline, "airline", "", "filter by airline IATA, ICAO, or name")
@@ -213,7 +221,7 @@ func (a *App) runBoard(ctx context.Context, cmd string, args []string) int {
 	fs.StringVar(&dateStr, "date", "", "filter by local flight date YYYY-MM-DD")
 	fs.StringVar(&fromTime, "from", "", "filter scheduled time >= HH:MM")
 	fs.StringVar(&untilTime, "until", "", "filter scheduled time <= HH:MM")
-	fs.BoolVar(&delayedOnly, "delayed-only", false, "only show delayed flights (>=15m or status delayed)")
+	fs.BoolVar(&delayedOnly, "delayed-only", false, "only show delayed flights (measured >=15m or status delayed)")
 	fs.BoolVar(&allDays, "all-days", false, "fetch full ~14-day schedule instead of 2-day board")
 	fs.IntVar(&limit, "limit", 30, "maximum flights to return (0 for all)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
@@ -252,8 +260,13 @@ func (a *App) runBoard(ctx context.Context, cmd string, args []string) int {
 	if len(pos) != 1 {
 		return writeError(a.Stderr, human, &aena.ValidationError{Message: fmt.Sprintf("%s requires exactly one <airport> argument", cmd)})
 	}
-	// Reject explicitly passed empty values on typed/constrained flags before any HTTP I/O.
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"date": true, "from": true, "until": true, "status": true}); err != nil {
+	if err := rejectExplicitEmptyFlags(fs, map[string]bool{
+		otherFlag: true, "airline": true, "terminal": true,
+		"date": true, "from": true, "until": true, "status": true,
+	}); err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+	if err := aena.ValidateAirportQuery(pos[0]); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 
@@ -298,7 +311,7 @@ func (a *App) runBoard(ctx context.Context, cmd string, args []string) int {
 }
 
 func (a *App) runFlight(ctx context.Context, args []string) int {
-	humanHint := effectiveHumanFlag(args)
+	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("flight")
 	var (
 		flightType string
@@ -335,6 +348,9 @@ func (a *App) runFlight(ctx context.Context, args []string) int {
 	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"type": true, "date": true}); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
+	if err := aena.ValidateAirportQuery(pos[0]); err != nil {
+		return writeError(a.Stderr, human, err)
+	}
 
 	opts := aena.FlightQueryOptions{
 		Type:    flightType,
@@ -364,7 +380,7 @@ func (a *App) runFlight(ctx context.Context, args []string) int {
 }
 
 func (a *App) runStatus(ctx context.Context, args []string) int {
-	humanHint := effectiveHumanFlag(args)
+	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("status")
 	var (
 		dateStr string
@@ -388,6 +404,9 @@ func (a *App) runStatus(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, &aena.ValidationError{Message: "status requires exactly one <airport> argument"})
 	}
 	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"date": true}); err != nil {
+		return writeError(a.Stderr, human, err)
+	}
+	if err := aena.ValidateAirportQuery(pos[0]); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
 	if dateStr != "" {
@@ -433,9 +452,9 @@ func rejectExplicitEmptyFlags(fs *flag.FlagSet, names map[string]bool) error {
 	return foundErr
 }
 
-// effectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--")
-// so parse-error formatting matches success formatting identically.
-func effectiveHumanFlag(args []string) bool {
+// EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--")
+// so parse-error and early-env-error formatting match success formatting identically (L2).
+func EffectiveHumanFlag(args []string) bool {
 	human := false
 	for _, tok := range args {
 		if tok == "--" {
@@ -456,7 +475,7 @@ func effectiveHumanFlag(args []string) bool {
 }
 
 // parseFlags allows flags and positional arguments in any order, strictly enforces "--",
-// and rejects swallowed flags where a value-taking flag is immediately followed by another flag or "--".
+// and rejects option-looking tokens after value-taking flags (M2).
 func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
@@ -487,8 +506,8 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags map[string]
 				return nil, &aena.ValidationError{Message: fmt.Sprintf("flag %s requires a value", tok)}
 			}
 			next := args[i+1]
-			if next == "--" || boolFlags[next] || valFlags[next] {
-				return nil, &aena.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got %q)", tok, next)}
+			if next == "--" || (strings.HasPrefix(next, "-") && next != "-") {
+				return nil, &aena.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
 			}
 			flagArgs = append(flagArgs, tok, next)
 			i++
@@ -512,10 +531,10 @@ Usage:
 
 Commands:
   airports [query]                List Spain's 50 AENA airports (with IATA, ICAO, timezone)
-  departures <airport>            Live departures board (default 2-day window, --limit 30)
-  arrivals <airport>              Live arrivals board (default 2-day window, --limit 30)
-  flight <airport> <flight>       Look up a flight number (e.g. MAD IB339, BCN VY1234)
-  status <airport>                Operational summary (delays, statuses, terminals)
+  departures <airport>            Live departures board (rolling 2-day board, --limit 30)
+  arrivals <airport>              Live arrivals board (rolling 2-day board, --limit 30)
+  flight <airport> <flight>       Look up a flight number (e.g. MAD IB339, MAD IB415S, MAD JU7473)
+  status <airport>                Rolling-window operational snapshot of visible marketing flights
   mcp                             Run read-only JSON-RPC 2.0 MCP server over stdio
   version                         Print CLI version
   help [command]                  Show general or per-command help
@@ -528,7 +547,7 @@ Exit codes:
   0  Success
   1  Upstream, network, rate-limit (403/429), malformed response, or stdout write error
   2  Invalid arguments, flags, dates/times, or invalid AENA_BASE_URL
-  3  Airport or flight not found, or ambiguous airport match
+  3  Airport, flight, or out-of-horizon date not found, or ambiguous airport match
 `
 	_, err := io.WriteString(w, usage)
 	return err
@@ -538,23 +557,28 @@ func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "airports":
 		return "Usage: aena airports [query] [--search <text>] [--human] [--timeout 25s]\n" +
-			"List Spain's 50 AENA airports with IATA, ICAO, city, and IANA timezone (Europe/Madrid or Atlantic/Canary).\n", true
+			"List Spain's 50 AENA airports with IATA, ICAO, city, and IANA timezone (Europe/Madrid or Atlantic/Canary).\n" +
+			"Tip: use 'aena airports GC' to list all 8 Canary Islands airports.\n", true
 	case "departures":
 		return "Usage: aena departures <airport> [--to <iata|city>] [--airline <code|name>] [--terminal <t>]\n" +
 			"       [--status <status>] [--date YYYY-MM-DD] [--from HH:MM] [--until HH:MM]\n" +
 			"       [--delayed-only] [--all-days] [--limit 30] [--human] [--timeout 25s]\n" +
-			"Defaults: 2-day live board (--all-days or future --date fetches full ~14-day schedule), --limit 30 (0 = all).\n", true
+			"Window: today and tomorrow use AENA's compact 2-day board; --all-days or dates before today / after tomorrow query\n" +
+			"the full ~14-day Infovuelos rolling schedule (not a historical archive). Default --limit 30 (0 = all).\n", true
 	case "arrivals":
 		return "Usage: aena arrivals <airport> [--origin <iata|city>] [--airline <code|name>] [--terminal <t>]\n" +
 			"       [--status <status>] [--date YYYY-MM-DD] [--from HH:MM] [--until HH:MM]\n" +
 			"       [--delayed-only] [--all-days] [--limit 30] [--human] [--timeout 25s]\n" +
-			"Defaults: 2-day live board (--all-days or future --date fetches full ~14-day schedule), --limit 30 (0 = all).\n", true
+			"Window: today and tomorrow use AENA's compact 2-day board; --all-days or dates before today / after tomorrow query\n" +
+			"the full ~14-day Infovuelos rolling schedule (not a historical archive). Default --limit 30 (0 = all).\n", true
 	case "flight":
 		return "Usage: aena flight <airport> <flight> [--type all|departures|arrivals] [--date YYYY-MM-DD] [--all-days] [--human] [--timeout 25s]\n" +
-			"Matches IATA/ICAO prefixes and ignores leading zeros (e.g. IB339 == IB0339 == IBE339).\n", true
+			"Matches IATA/ICAO prefixes (including AENA-supplied aliases), ignores leading zeros, and preserves letter suffixes\n" +
+			"(e.g. IB339 == IB0339 == IBE339, IB415S == IB0415S == IBE0415S).\n", true
 	case "status":
 		return "Usage: aena status <airport> [--date YYYY-MM-DD] [--human] [--timeout 25s]\n" +
-			"Operational delay and status summary for departures and arrivals on the target local date (default today).\n", true
+			"Rolling-window operational snapshot of visible marketing flights on the target local date (default today).\n" +
+			"Separates measured delays (>=15m / >=900s) from AENA delayed status and excludes cancelled/diverted from delay stats.\n", true
 	case "mcp":
 		return "Usage: aena mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
 	case "version":

@@ -1,7 +1,6 @@
 package aena
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +27,7 @@ const (
 	maxRedirects       = 4
 	maxResponseBytes   = 64 << 20 // 64 MiB decompressed cap (MAD full 14-day schedule is ~30 MiB)
 	catalogCacheTTL    = 30 * time.Minute
+	horizonMaxDays     = 14
 	userAgent          = "aena-cli/0.1 (+https://github.com/AbrahamCete/aena-cli)"
 )
 
@@ -75,8 +75,28 @@ func WithNowFunc(fn func() time.Time) ClientOption {
 	}
 }
 
-// ValidateLoopbackBaseURL strictly validates an AENA_BASE_URL override for local testing only.
-// Rejects non-loopback hosts, userinfo, queries, ForceQuery, fragments, and empty ports.
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateLoopbackBaseURL strictly validates an AENA_BASE_URL override for local testing only (L1).
+// Rejects non-loopback hosts, Unicode lookalikes (e.g. localhoſt), unbracketed IPv6 authorities,
+// userinfo, queries, ForceQuery, fragments, and empty ports.
 func ValidateLoopbackBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -104,9 +124,12 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if u.Host == "" {
 		return "", &ValidationError{Message: "AENA_BASE_URL must include a loopback host"}
 	}
-	// Reject explicit empty port like "http://127.0.0.1:/".
 	if strings.HasSuffix(u.Host, ":") {
 		return "", &ValidationError{Message: "AENA_BASE_URL must not contain an empty port"}
+	}
+	// Reject bare unbracketed IPv6 literals in authority (e.g. http://::1:8080).
+	if strings.Count(u.Host, ":") > 1 && !strings.HasPrefix(u.Host, "[") {
+		return "", &ValidationError{Message: "AENA_BASE_URL IPv6 addresses must be enclosed in brackets"}
 	}
 	host := u.Hostname()
 	port := u.Port()
@@ -123,10 +146,9 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+	if equalFoldASCII(host, "localhost") {
 		return true
 	}
-	// Reject IPv6 zone IDs.
 	if strings.Contains(host, "%") {
 		return false
 	}
@@ -141,13 +163,15 @@ type Client struct {
 	retryDelay time.Duration
 	nowFunc    func() time.Time
 
-	cacheMu       sync.Mutex
-	cachedCatalog []Airport
-	cacheExpiry   time.Time
-	cacheGen      uint64
+	cacheMu           sync.Mutex
+	cachedCatalog     []Airport
+	cacheExpiry       time.Time
+	cacheGen          uint64
+	cacheCommittedGen uint64
 }
 
 // NewClient constructs a hardened read-only AENA client.
+// Request timeouts follow the caller's context deadline (falling back to 25s when unset) (M6).
 func NewClient(opts ...ClientOption) *Client {
 	c := &Client{
 		baseURL:    DefaultBaseURL,
@@ -161,14 +185,12 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.ResponseHeaderTimeout = defaultHTTPTimeout
+		// Do not clamp ResponseHeaderTimeout or Client.Timeout below a caller-raised ctx deadline (M6).
 		c.httpClient = &http.Client{
 			Transport:     tr,
-			Timeout:       defaultHTTPTimeout,
 			CheckRedirect: makeRedirectChecker(c.baseURL),
 		}
 	} else {
-		// Clone wrapper so we enforce our redirect policy without mutating caller's client.
 		cloned := *c.httpClient
 		cloned.CheckRedirect = makeRedirectChecker(c.baseURL)
 		c.httpClient = &cloned
@@ -180,12 +202,13 @@ func canonicalPort(u *url.URL) string {
 	if p := u.Port(); p != "" {
 		return p
 	}
-	if strings.EqualFold(u.Scheme, "https") {
+	if equalFoldASCII(u.Scheme, "https") {
 		return "443"
 	}
 	return "80"
 }
 
+// makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port) (L1).
 func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Request) error {
 	baseU, _ := url.Parse(baseRaw)
 	return func(req *http.Request, via []*http.Request) error {
@@ -199,10 +222,10 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		if orig == nil || req.URL == nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect target could not be verified"}}
 		}
-		if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-			return &nonRetryableError{err: &UpstreamError{Message: "upstream attempted HTTPS-to-HTTP downgrade redirect (blocked)"}}
+		if !equalFoldASCII(orig.Scheme, req.URL.Scheme) {
+			return &nonRetryableError{err: &UpstreamError{Message: "upstream attempted cross-scheme redirect (blocked)"}}
 		}
-		if !strings.EqualFold(orig.Hostname(), req.URL.Hostname()) || canonicalPort(orig) != canonicalPort(req.URL) {
+		if !equalFoldASCII(orig.Hostname(), req.URL.Hostname()) || canonicalPort(orig) != canonicalPort(req.URL) {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream attempted cross-origin redirect (blocked)"}}
 		}
 		if req.URL.User != nil {
@@ -214,6 +237,9 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 
 // Airports returns the normalized catalog of all 50 Spanish AENA airports, optionally filtered.
 func (c *Client) Airports(ctx context.Context, search string) ([]Airport, error) {
+	if search != "" && foldText(search) == "" {
+		return nil, &ValidationError{Message: fmt.Sprintf("invalid airport search %q: must contain letters or digits", search)}
+	}
 	all, err := c.allAirports(ctx)
 	if err != nil {
 		return nil, err
@@ -223,8 +249,8 @@ func (c *Client) Airports(ctx context.Context, search string) ([]Airport, error)
 
 // ResolveAirport resolves one airport from the AENA catalog by IATA, ICAO, city, or name.
 func (c *Client) ResolveAirport(ctx context.Context, query string) (Airport, error) {
-	if strings.TrimSpace(query) == "" {
-		return Airport{}, &ValidationError{Message: "airport query must not be blank"}
+	if err := ValidateAirportQuery(query); err != nil {
+		return Airport{}, err
 	}
 	all, err := c.allAirports(ctx)
 	if err != nil {
@@ -245,8 +271,8 @@ func (c *Client) allAirports(ctx context.Context) ([]Airport, error) {
 		c.cacheMu.Unlock()
 		return cp, nil
 	}
-	gen := c.cacheGen + 1
-	c.cacheGen = gen
+	c.cacheGen++
+	gen := c.cacheGen
 	c.cacheMu.Unlock()
 
 	endpoint := c.baseURL + "/sites/Satellite?pagename=AENA_InfoAeropuertos&l=es_ES"
@@ -263,12 +289,15 @@ func (c *Client) allAirports(ctx context.Context) ([]Airport, error) {
 		return nil, err
 	}
 
+	// L3: Track newest successfully committed generation so a later failed miss never prevents
+	// caching an earlier valid response while preserving newest-wins ordering on concurrent successes.
 	c.cacheMu.Lock()
-	if c.cacheGen == gen {
+	if gen > c.cacheCommittedGen {
 		stored := make([]Airport, len(airports))
 		copy(stored, airports)
 		c.cachedCatalog = stored
 		c.cacheExpiry = c.nowFunc().Add(catalogCacheTTL)
+		c.cacheCommittedGen = gen
 	}
 	c.cacheMu.Unlock()
 
@@ -291,7 +320,18 @@ func (c *Client) needsFullSchedule(ap Airport, dateStr string, allDays bool) boo
 	return dateStr < today || dateStr > tomorrow
 }
 
-func (c *Client) fetchRawFlights(ctx context.Context, ap Airport, flightType string, fullSchedule bool) ([]Flight, []string, error) {
+func (c *Client) isOutsideHorizon(ap Airport, dateStr string) bool {
+	if dateStr == "" {
+		return false
+	}
+	loc := LocationForAirport(ap)
+	nowLocal := c.nowFunc().In(loc)
+	today := nowLocal.Format("2006-01-02")
+	maxDate := nowLocal.AddDate(0, 0, horizonMaxDays).Format("2006-01-02")
+	return dateStr < today || dateStr > maxDate
+}
+
+func (c *Client) fetchRawFlights(ctx context.Context, ap Airport, flightType string, fullSchedule bool) ([]Flight, int, []string, error) {
 	q := url.Values{}
 	q.Set("pagename", "AENA_ConsultarVuelos")
 	q.Set("airport", ap.IATA)
@@ -304,11 +344,11 @@ func (c *Client) fetchRawFlights(ctx context.Context, ap Airport, flightType str
 
 	body, err := c.getJSONArray(ctx, endpoint, label)
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	var raw []rawFlight
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, nil, &UpstreamError{Message: fmt.Sprintf("AENA flights endpoint (%s) returned invalid JSON schema", label)}
+		return nil, 0, nil, &UpstreamError{Message: fmt.Sprintf("AENA flights endpoint (%s) returned invalid JSON schema", label)}
 	}
 	return normalizeFlights(ap, flightType, raw)
 }
@@ -324,9 +364,8 @@ func (c *Client) Arrivals(ctx context.Context, airportQuery string, opts BoardOp
 }
 
 func (c *Client) board(ctx context.Context, airportQuery, flightType string, opts BoardOptions) (*FlightBoard, error) {
-	// Validate all filters strictly before any HTTP I/O.
-	if strings.TrimSpace(airportQuery) == "" {
-		return nil, &ValidationError{Message: "airport query must not be blank"}
+	if err := ValidateAirportQuery(airportQuery); err != nil {
+		return nil, err
 	}
 	if err := ValidateBoardOptions(opts); err != nil {
 		return nil, err
@@ -336,13 +375,17 @@ func (c *Client) board(ctx context.Context, airportQuery, flightType string, opt
 		return nil, err
 	}
 
+	loc := LocationForAirport(ap)
+	nowLocal := c.nowFunc().In(loc)
+	today := nowLocal.Format("2006-01-02")
+
 	full := c.needsFullSchedule(ap, opts.Date, opts.AllDays)
 	window := "2_days"
 	if full {
 		window = "full"
 	}
 
-	flights, warnings, err := c.fetchRawFlights(ctx, ap, flightType, full)
+	flights, dups, warnings, err := c.fetchRawFlights(ctx, ap, flightType, full)
 	if err != nil {
 		return nil, err
 	}
@@ -355,23 +398,37 @@ func (c *Client) board(ctx context.Context, airportQuery, flightType string, opt
 		filtered = []Flight{}
 	}
 
+	// H1: Distinguish out-of-horizon empty dates from observed empty boards.
+	if total == 0 && opts.Date != "" && c.isOutsideHorizon(ap, opts.Date) {
+		return nil, &NotFoundError{Message: fmt.Sprintf("date %s is outside AENA Infovuelos rolling horizon (roughly now-2h through +%d days) and returned no %ss for %s (%s)",
+			opts.Date, horizonMaxDays, direction, ap.Name, ap.IATA)}
+	}
+
+	if opts.Date == "" || opts.Date == today {
+		warnings = append([]string{rollingWindowWarning}, warnings...)
+	}
+
 	return &FlightBoard{
-		Airport:        ap,
-		Direction:      direction,
-		ScheduleWindow: window,
-		FilterDate:     opts.Date,
-		TotalMatching:  total,
-		Count:          len(filtered),
-		Flights:        filtered,
-		Warnings:       warnings,
-		Source:         sourceAENA,
+		Airport:              ap,
+		Direction:            direction,
+		Coverage:             coverageRollingSnapshot,
+		CountingUnit:         countingUnitMarketing,
+		ScheduleWindow:       window,
+		RetrievedAt:          nowLocal.Format(time.RFC3339),
+		FilterDate:           opts.Date,
+		DuplicatesReconciled: dups,
+		TotalMatching:        total,
+		Count:                len(filtered),
+		Flights:              filtered,
+		Warnings:             warnings,
+		Source:               sourceAENA,
 	}, nil
 }
 
 // Flight searches for a specific flight number at an AENA airport across departures and/or arrivals.
 func (c *Client) Flight(ctx context.Context, airportQuery, flightQuery string, opts FlightQueryOptions) (*FlightSearchResult, error) {
-	if strings.TrimSpace(airportQuery) == "" {
-		return nil, &ValidationError{Message: "airport query must not be blank"}
+	if err := ValidateAirportQuery(airportQuery); err != nil {
+		return nil, err
 	}
 	if err := ValidateFlightQueryOptions(flightQuery, opts); err != nil {
 		return nil, err
@@ -380,6 +437,9 @@ func (c *Client) Flight(ctx context.Context, airportQuery, flightQuery string, o
 	if err != nil {
 		return nil, err
 	}
+
+	loc := LocationForAirport(ap)
+	nowLocal := c.nowFunc().In(loc)
 
 	full := c.needsFullSchedule(ap, opts.Date, opts.AllDays)
 	window := "2_days"
@@ -394,34 +454,36 @@ func (c *Client) Flight(ctx context.Context, airportQuery, flightQuery string, o
 
 	var (
 		allFlights []Flight
+		dups       int
 		warnings   []string
 	)
 	switch mode {
 	case "departures":
-		f, w, err := c.fetchRawFlights(ctx, ap, "S", full)
+		f, d, w, err := c.fetchRawFlights(ctx, ap, "S", full)
 		if err != nil {
 			return nil, err
 		}
-		allFlights, warnings = f, w
+		allFlights, dups, warnings = f, d, w
 	case "arrivals":
-		f, w, err := c.fetchRawFlights(ctx, ap, "L", full)
+		f, d, w, err := c.fetchRawFlights(ctx, ap, "L", full)
 		if err != nil {
 			return nil, err
 		}
-		allFlights, warnings = f, w
+		allFlights, dups, warnings = f, d, w
 	default:
 		var wg sync.WaitGroup
 		var depF, arrF []Flight
+		var depD, arrD int
 		var depW, arrW []string
 		var depErr, arrErr error
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			depF, depW, depErr = c.fetchRawFlights(ctx, ap, "S", full)
+			depF, depD, depW, depErr = c.fetchRawFlights(ctx, ap, "S", full)
 		}()
 		go func() {
 			defer wg.Done()
-			arrF, arrW, arrErr = c.fetchRawFlights(ctx, ap, "L", full)
+			arrF, arrD, arrW, arrErr = c.fetchRawFlights(ctx, ap, "L", full)
 		}()
 		wg.Wait()
 		if depErr != nil {
@@ -431,6 +493,7 @@ func (c *Client) Flight(ctx context.Context, airportQuery, flightQuery string, o
 			return nil, arrErr
 		}
 		allFlights = append(depF, arrF...)
+		dups = depD + arrD
 		warnings = append(depW, arrW...)
 	}
 
@@ -448,21 +511,25 @@ func (c *Client) Flight(ctx context.Context, airportQuery, flightQuery string, o
 	}
 
 	return &FlightSearchResult{
-		Airport:        ap,
-		Query:          strings.TrimSpace(flightQuery),
-		ScheduleWindow: window,
-		FilterDate:     opts.Date,
-		Count:          len(matched),
-		Flights:        matched,
-		Warnings:       warnings,
-		Source:         sourceAENA,
+		Airport:              ap,
+		Query:                strings.TrimSpace(flightQuery),
+		Coverage:             coverageRollingSnapshot,
+		CountingUnit:         countingUnitMarketing,
+		ScheduleWindow:       window,
+		RetrievedAt:          nowLocal.Format(time.RFC3339),
+		FilterDate:           opts.Date,
+		DuplicatesReconciled: dups,
+		Count:                len(matched),
+		Flights:              matched,
+		Warnings:             warnings,
+		Source:               sourceAENA,
 	}, nil
 }
 
-// AirportStatus returns an operational summary (departures & arrivals delays/statuses) for one date.
+// AirportStatus returns a rolling-window operational snapshot of visible marketing flights for one date.
 func (c *Client) AirportStatus(ctx context.Context, airportQuery, dateStr string) (*AirportStatus, error) {
-	if strings.TrimSpace(airportQuery) == "" {
-		return nil, &ValidationError{Message: "airport query must not be blank"}
+	if err := ValidateAirportQuery(airportQuery); err != nil {
+		return nil, err
 	}
 	if dateStr != "" {
 		if _, err := ValidateDate(dateStr); err != nil {
@@ -481,19 +548,24 @@ func (c *Client) AirportStatus(ctx context.Context, airportQuery, dateStr string
 		targetDate = nowLocal.Format("2006-01-02")
 	}
 	full := c.needsFullSchedule(ap, targetDate, false)
+	window := "2_days"
+	if full {
+		window = "full"
+	}
 
 	var wg sync.WaitGroup
 	var depF, arrF []Flight
+	var depD, arrD int
 	var depW, arrW []string
 	var depErr, arrErr error
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		depF, depW, depErr = c.fetchRawFlights(ctx, ap, "S", full)
+		depF, depD, depW, depErr = c.fetchRawFlights(ctx, ap, "S", full)
 	}()
 	go func() {
 		defer wg.Done()
-		arrF, arrW, arrErr = c.fetchRawFlights(ctx, ap, "L", full)
+		arrF, arrD, arrW, arrErr = c.fetchRawFlights(ctx, ap, "L", full)
 	}()
 	wg.Wait()
 	if depErr != nil {
@@ -505,21 +577,42 @@ func (c *Client) AirportStatus(ctx context.Context, airportQuery, dateStr string
 
 	depStats := computeDirectionStats(depF, targetDate)
 	arrStats := computeDirectionStats(arrF, targetDate)
-	warnings := append(depW, arrW...)
+	total := depStats.Total + arrStats.Total
+
+	// H1: Reject dates outside AENA's rolling horizon that returned zero flights instead of reporting an empty daily total.
+	if total == 0 && c.isOutsideHorizon(ap, targetDate) {
+		return nil, &NotFoundError{Message: fmt.Sprintf("date %s is outside AENA Infovuelos rolling horizon (roughly now-2h through +%d days) and returned no visible flights for %s (%s)",
+			targetDate, horizonMaxDays, ap.Name, ap.IATA)}
+	}
+
+	warnings := []string{rollingWindowWarning}
+	warnings = append(warnings, depW...)
+	warnings = append(warnings, arrW...)
 
 	return &AirportStatus{
-		Airport:      ap,
-		Date:         targetDate,
-		GeneratedAt:  nowLocal.Format(time.RFC3339),
-		Departures:   depStats,
-		Arrivals:     arrStats,
-		TotalFlights: depStats.Total + arrStats.Total,
-		Warnings:     warnings,
-		Source:       sourceAENA,
+		Airport:              ap,
+		Date:                 targetDate,
+		Coverage:             coverageRollingSnapshot,
+		CountingUnit:         countingUnitMarketing,
+		ScheduleWindow:       window,
+		RetrievedAt:          nowLocal.Format(time.RFC3339),
+		DuplicatesReconciled: depD + arrD,
+		Departures:           depStats,
+		Arrivals:             arrStats,
+		TotalFlights:         total,
+		Warnings:             warnings,
+		Source:               sourceAENA,
 	}, nil
 }
 
 func (c *Client) getJSONArray(ctx context.Context, endpoint, routeLabel string) ([]byte, error) {
+	// M6: Respect caller's raised deadline; apply default 25s safety timeout only when caller set no deadline.
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultHTTPTimeout)
+		defer cancel()
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -580,9 +673,12 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 		if errors.As(err, &nr) {
 			return nil, -1, nr
 		}
-		// Classify malformed redirect Location errors as non-retryable without leaking raw URL text.
 		if isMalformedRedirectError(err) {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("upstream returned malformed redirect target on %s", routeLabel)}}
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, 0, context.DeadlineExceeded
 		}
 		return nil, 0, &UpstreamError{Message: fmt.Sprintf("network error fetching %s", routeLabel)}
 	}
@@ -645,11 +741,24 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("AENA response for %s contained invalid UTF-8", routeLabel)}}
 	}
 
-	trimmed := bytes.TrimSpace(body)
+	// L1: Enforce strict RFC 8259 JSON whitespace (SP, TAB, CR, LF) rather than Unicode TrimSpace.
+	trimmed := trimJSONWhitespace(body)
 	if len(trimmed) == 0 || trimmed[0] != '[' || !json.Valid(trimmed) {
 		return nil, -1, &nonRetryableError{err: &UpstreamError{Message: fmt.Sprintf("AENA response for %s was not a valid JSON array", routeLabel)}}
 	}
 	return trimmed, 0, nil
+}
+
+func trimJSONWhitespace(b []byte) []byte {
+	start := 0
+	for start < len(b) && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r' || b[start] == '\n') {
+		start++
+	}
+	end := len(b)
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\r' || b[end-1] == '\n') {
+		end--
+	}
+	return b[start:end]
 }
 
 func isMalformedRedirectError(err error) bool {
@@ -664,13 +773,10 @@ func isMalformedRedirectError(err error) bool {
 }
 
 // parseBoundedRetryAfter parses RFC 9110 Retry-After (unsigned delay-seconds or HTTP-date).
-// Returns (0, true) when header is absent, (delay, true) when <= 5s, and (-1, false) when
-// invalid or exceeding the 5-second cap (preventing integer overflow before multiplying).
 func parseBoundedRetryAfter(val string, now time.Time) (time.Duration, bool) {
 	if val == "" {
 		return 0, true
 	}
-	// Strictly unsigned ASCII digits only for delay-seconds (RFC 9110 §10.2.3).
 	allDigits := true
 	for i := 0; i < len(val); i++ {
 		if val[i] < '0' || val[i] > '9' {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -54,14 +53,7 @@ func main() {
 	if envURL := strings.TrimSpace(os.Getenv("AENA_BASE_URL")); envURL != "" {
 		validated, err := aena.ValidateLoopbackBaseURL(envURL)
 		if err != nil {
-			b, _ := json.MarshalIndent(map[string]any{
-				"error": map[string]any{
-					"code":    "invalid_arguments",
-					"message": err.Error(),
-				},
-			}, "", "  ")
-			_, _ = fmt.Fprintln(os.Stderr, string(b))
-			os.Exit(cli.ExitUsage)
+			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
 		}
 		opts = append(opts, aena.WithBaseURL(validated))
 	}

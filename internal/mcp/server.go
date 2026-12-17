@@ -41,6 +41,14 @@ var mcpAllowedFlightTypes = map[string]bool{
 	"arrivals":   true,
 }
 
+var mcpAllowedStatuses = func() map[string]bool {
+	m := make(map[string]bool, len(aena.ValidNormalizedStatuses))
+	for _, s := range aena.ValidNormalizedStatuses {
+		m[s] = true
+	}
+	return m
+}()
+
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -307,6 +315,27 @@ func serveStdio(ctx context.Context, client *aena.Client, version string, stdin 
 			}
 			continue
 		}
+		// M7: Recursively validate any non-params extension fields on the envelope so duplicate
+		// keys inside accepted extension objects/arrays cannot bypass no-duplicate-key guarantees.
+		extErr := error(nil)
+		for k, v := range raw {
+			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
+				continue
+			}
+			if err := validateNoDuplicateKeysRecursive(v, 0); err != nil {
+				extErr = err
+				break
+			}
+		}
+		if extErr != nil {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
 
 		var jrpc string
 		if rawJrpc, ok := raw["jsonrpc"]; !ok || json.Unmarshal(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
@@ -371,6 +400,19 @@ func serveStdio(ctx context.Context, client *aena.Client, version string, stdin 
 		}
 
 		params, hasParams := raw["params"]
+		// M7: Validate params subtree recursively once for every request with params so
+		// arbitrary extension subtrees inside initialize/ping/tools/* cannot smuggle duplicate keys.
+		if hasParams {
+			if err := validateNoDuplicateKeysRecursive(params, 0); err != nil {
+				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
+					if werr := shutdown(0); werr != nil {
+						return werr
+					}
+					return serr
+				}
+				continue
+			}
+		}
 		switch method {
 		case "initialize":
 			if initialized {
@@ -781,7 +823,35 @@ func validateMetaObject(raw json.RawMessage) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("_meta must be a JSON object")
 	}
-	return validateNoDuplicateKeysRecursive(trimmed, 0)
+	fields, err := parseObjectNoDuplicateKeys(trimmed)
+	if err != nil {
+		return err
+	}
+	for k, v := range fields {
+		if err := validateNoDuplicateKeysRecursive(v, 1); err != nil {
+			return err
+		}
+		// M7: MCP RequestMeta.progressToken must be a string or number when present.
+		if k == "progressToken" && !isValidProgressToken(v) {
+			return errors.New("_meta.progressToken must be a string or number")
+		}
+	}
+	return nil
+}
+
+func isValidProgressToken(raw json.RawMessage) bool {
+	tv := trimJSONWhitespace(raw)
+	if len(tv) == 0 {
+		return false
+	}
+	if tv[0] == '"' {
+		var s string
+		return json.Unmarshal(tv, &s) == nil
+	}
+	if (tv[0] >= '0' && tv[0] <= '9') || tv[0] == '-' {
+		return json.Valid(tv)
+	}
+	return false
 }
 
 func validateEmptyObjectParams(raw json.RawMessage) error {
@@ -918,9 +988,9 @@ func listTools() []toolDefinition {
 			"date":         map[string]any{"type": "string", "pattern": `^\d{4}-\d{2}-\d{2}$`, "description": "Optional local airport date YYYY-MM-DD (dates beyond tomorrow automatically fetch the full ~14-day schedule)."},
 			"from":         map[string]any{"type": "string", "pattern": `^\d{2}:\d{2}$`, "description": "Optional minimum scheduled local time HH:MM."},
 			"until":        map[string]any{"type": "string", "pattern": `^\d{2}:\d{2}$`, "description": "Optional maximum scheduled local time HH:MM."},
-			"delayed_only": map[string]any{"type": "boolean", "description": "When true, return only delayed flights (>=15m or delayed status)."},
-			"all_days":     map[string]any{"type": "boolean", "description": "When true, fetch the full ~14-day schedule instead of the default 2-day live board."},
-			"limit":        map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum flights to return (default 30, 0 for all matching)."},
+			"delayed_only": map[string]any{"type": "boolean", "description": "When true, return only delayed flights (measured delay >=15m / >=900s excluding cancelled/diverted, or status delayed)."},
+			"all_days":     map[string]any{"type": "boolean", "description": "When true, fetch the full ~14-day rolling schedule instead of the default 2-day live board."},
+			"limit":        map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum flights to return (default 30; 0 returns all matching rows, which can exceed 20 MiB on full MAD boards)."},
 		}
 	}
 
@@ -939,7 +1009,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "aena_departures",
-			Description: "Fetch live departures from an AENA airport in Spain (gates, check-in counters, terminals, aircraft, scheduled/estimated local times, delay minutes, and normalized status).",
+			Description: "Fetch visible departure marketing flights from AENA Infovuelos' rolling window (~2h prior through up to 14 days ahead), reconciling overlapping duplicate marketing keys.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -950,7 +1020,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "aena_arrivals",
-			Description: "Fetch live arrivals at an AENA airport in Spain (baggage belts, halls, terminals, aircraft, scheduled/estimated local times, delay minutes, and normalized status).",
+			Description: "Fetch visible arrival marketing flights from AENA Infovuelos' rolling window (~2h prior through up to 14 days ahead), reconciling overlapping duplicate marketing keys.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -961,24 +1031,24 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "aena_flight",
-			Description: "Look up a specific flight number at an AENA airport (normalizes IATA/ICAO prefixes and leading zeros, e.g. IB339 == IB0339 == IBE339).",
+			Description: "Look up a specific marketing flight number at an AENA airport (normalizes IATA/ICAO prefixes including AENA-supplied aliases, ignores leading zeros, and preserves letter suffixes such as IB415S).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"airport", "flight"},
 				"properties": map[string]any{
 					"airport":  map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "AENA airport IATA/ICAO code, city, or name."},
-					"flight":   map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Flight number such as IB339, IB0339, IBE339, FR8345, or 339."},
+					"flight":   map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "Flight number such as IB339, IB415S, JU7473, FR8345, or 339."},
 					"type":     map[string]any{"type": "string", "enum": []string{"all", "departures", "arrivals"}, "description": "Direction to search (default all)."},
 					"date":     map[string]any{"type": "string", "pattern": `^\d{4}-\d{2}-\d{2}$`, "description": "Optional local airport date YYYY-MM-DD."},
-					"all_days": map[string]any{"type": "boolean", "description": "When true, search the full ~14-day schedule."},
+					"all_days": map[string]any{"type": "boolean", "description": "When true, search the full ~14-day rolling schedule."},
 				},
 			},
 			Annotations: ro,
 		},
 		{
 			Name:        "aena_airport_status",
-			Description: "Return an operational summary for one AENA airport on a target local date (default today): total departures/arrivals, delayed count (>=15m), cancelled/diverted count, average and max delay minutes, and breakdown by terminal and status.",
+			Description: "Return a rolling-window operational snapshot of visible marketing flights for one AENA airport on a target local date (default today), separating measured >=15m delays from reported delayed status and excluding cancelled/diverted flights from delay averages.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1144,11 +1214,17 @@ func decodeBoardToolArgs(rawArgs json.RawMessage, otherKey string) (string, aena
 	if err != nil {
 		return "", aena.BoardOptions{}, err
 	}
+	if err := aena.ValidateAirportQuery(airport); err != nil {
+		return "", aena.BoardOptions{}, err
+	}
 	opts := aena.BoardOptions{Limit: 30}
 	if r, ok := fields[otherKey]; ok {
 		opts.OtherAirport, err = decodeString(r, otherKey)
 		if err != nil {
 			return "", opts, err
+		}
+		if strings.TrimSpace(opts.OtherAirport) == "" {
+			return "", opts, fmt.Errorf("%s must not be empty", otherKey)
 		}
 	}
 	if r, ok := fields["airline"]; ok {
@@ -1156,11 +1232,17 @@ func decodeBoardToolArgs(rawArgs json.RawMessage, otherKey string) (string, aena
 		if err != nil {
 			return "", opts, err
 		}
+		if strings.TrimSpace(opts.Airline) == "" {
+			return "", opts, errors.New("airline must not be empty")
+		}
 	}
 	if r, ok := fields["terminal"]; ok {
 		opts.Terminal, err = decodeString(r, "terminal")
 		if err != nil {
 			return "", opts, err
+		}
+		if strings.TrimSpace(opts.Terminal) == "" {
+			return "", opts, errors.New("terminal must not be empty")
 		}
 	}
 	if r, ok := fields["status"]; ok {
@@ -1168,8 +1250,9 @@ func decodeBoardToolArgs(rawArgs json.RawMessage, otherKey string) (string, aena
 		if err != nil {
 			return "", opts, err
 		}
-		if opts.Status == "" {
-			return "", opts, errors.New("status must not be empty")
+		// M3: Enforce the exact published lowercase enum in MCP.
+		if !mcpAllowedStatuses[opts.Status] {
+			return "", opts, fmt.Errorf("status must be one of %s", strings.Join(aena.ValidNormalizedStatuses, ", "))
 		}
 	}
 	if r, ok := fields["date"]; ok {
@@ -1303,6 +1386,9 @@ func handleToolCall(ctx context.Context, client *aena.Client, id json.RawMessage
 		if err != nil {
 			return invalidParamsError(id, err.Error())
 		}
+		if err := aena.ValidateAirportQuery(airport); err != nil {
+			return mapDomainError(id, err)
+		}
 		flight, err := decodeRequiredNonBlank(fields, "flight")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
@@ -1350,6 +1436,9 @@ func handleToolCall(ctx context.Context, client *aena.Client, id json.RawMessage
 		airport, err := decodeRequiredNonBlank(fields, "airport")
 		if err != nil {
 			return invalidParamsError(id, err.Error())
+		}
+		if err := aena.ValidateAirportQuery(airport); err != nil {
+			return mapDomainError(id, err)
 		}
 		var dateStr string
 		if r, ok := fields["date"]; ok {

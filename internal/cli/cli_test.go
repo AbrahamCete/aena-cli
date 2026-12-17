@@ -115,7 +115,7 @@ func TestCLICommandsSanitizationAndValidation(t *testing.T) {
 		}
 
 		code, out, errOut = runTestCLI(t, srv, "status", "MAD", "--human")
-		if code != ExitOK || errOut != "" || !strings.Contains(out, "Total flights: 3") || !strings.Contains(out, "+160m") {
+		if code != ExitOK || errOut != "" || !strings.Contains(out, "Visible marketing flights: 3") || !strings.Contains(out, "+160m") || !strings.Contains(out, "rolling snapshot") {
 			t.Fatalf("status --human failed: code=%d err=%q out=%q", code, errOut, out)
 		}
 
@@ -148,11 +148,25 @@ func TestCLICommandsSanitizationAndValidation(t *testing.T) {
 			{"departures"},
 			{"departures", "MAD", "extra"},
 			{"departures", "MAD", "--date="},
+			{"departures", "MAD", "--to="},
+			{"departures", "MAD", "--airline="},
+			{"departures", "MAD", "--terminal="},
+			{"departures", "MAD", "--to", "--human=TRUE"},
+			{"departures", "MAD", "--to", "--date=2026-12-17"},
+			{"departures", "MAD", "--to", "--bad"},
+			{"departures", "MAD", "--to", "???"},
+			{"departures", "MAD", "--from=+1:00"},
+			{"departures", "MAD", "--until=01:-0"},
+			{"departures", "!!!"},
 			{"departures", "MAD", "--date", "2026-02-30"},
 			{"departures", "MAD", "--from", "18:00", "--until", "10:00"},
 			{"departures", "MAD", "--to", "--human"},
 			{"departures", "MAD", "--timeout", "0s"},
+			{"arrivals", "MAD", "--origin", "--limit=1"},
+			{"airports", "--search", "--bad"},
+			{"airports", "--search="},
 			{"flight", "MAD"},
+			{"flight", "MAD", "!!!"},
 			{"flight", "MAD", "IB339", "--type="},
 			{"status", "MAD", "--date="},
 			{"help", "--bad"},
@@ -182,6 +196,18 @@ func TestCLICommandsSanitizationAndValidation(t *testing.T) {
 		app := &App{Version: "0.1.0-test", Stdin: strings.NewReader(""), Stdout: failingWriter{}, Stderr: &stderr}
 		if code := app.Run(context.Background(), []string{"version"}); code != ExitUpstream || stderr.Len() == 0 {
 			t.Fatalf("stdout write failure must return ExitUpstream (1), got %d", code)
+		}
+
+		// L2: JSON stderr escapes DEL, C1, and BiDi controls while preserving decoded string value.
+		stderr.Reset()
+		rawHostile := "bad \x7f\u0085\u202einput\u202c"
+		WriteError(&stderr, false, &aena.ValidationError{Message: rawHostile})
+		if strings.ContainsAny(stderr.String(), "\x7f\u0085\u202e\u202c") {
+			t.Fatalf("L2 raw control chars leaked in JSON stderr: %q", stderr.String())
+		}
+		var env cliErrorEnvelope
+		if err := json.Unmarshal(stderr.Bytes(), &env); err != nil || env.Error.Message != rawHostile {
+			t.Fatalf("L2 decoded JSON message altered: err=%v msg=%q", err, env.Error.Message)
 		}
 	})
 }
